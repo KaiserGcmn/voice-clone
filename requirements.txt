@@ -1,0 +1,6 @@
+# CPU-only PyTorch (no multi-GB CUDA download)
+--extra-index-url https://download.pytorch.org/whl/cpu
+# pins torch 2.6.0, transformers 5.2.0 and the rest
+chatterbox-tts==0.1.7
+# the Perth watermarker imports pkg_resources, removed in setuptools 81
+setuptools<81

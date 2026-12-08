@@ -1,0 +1,15 @@
+# Python environment made by install.sh
+venv/
+__pycache__/
+*.pyc
+
+# saved voices: recordings of real people, never published
+ref/
+
+# generated audio
+*.wav
+*.mp3
+*.ogg
+*.opus
+*.flac
+*.m4a

@@ -1,0 +1,10 @@
+#!/bin/sh
+# voice-clone command: runs voice_clone.py with the project's own Python
+# environment (install.sh links this file into ~/.local/bin).
+here=$(dirname "$(readlink -f "$0")")
+if [ ! -x "$here/venv/bin/python" ]; then
+    echo "voice-clone: not installed yet; run $here/install.sh" >&2
+    exit 1
+fi
+export TRANSFORMERS_VERBOSITY=error
+exec "$here/venv/bin/python" "$here/voice_clone.py" "$@"
