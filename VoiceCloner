@@ -1,0 +1,5 @@
+#!/bin/sh
+# VoiceCloner command: the window for voice-clone. It runs in the system
+# Python (GTK 3 via python3-gi); the model itself runs in the voice-clone venv.
+here=$(dirname "$(readlink -f "$0")")
+exec python3 "$here/voice_clone_gui.py" "$@"

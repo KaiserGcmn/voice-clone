@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import sys
 import time
+import unicodedata
 import wave
 from datetime import datetime
 
@@ -15,7 +16,7 @@ REF_DIR = os.path.join(HERE, "ref")
 DEFAULT_FILE = os.path.join(REF_DIR, ".default")
 SR = 24000
 FRAME = 0.05  # seconds per analysis frame
-COMMANDS = {"say", "add", "list", "ls", "remove", "rm", "default"}
+COMMANDS = {"say", "add", "list", "ls", "remove", "rm", "default", "rename", "mv"}
 
 # PyTorch uses every core by default; on hybrid Intel CPUs the slow low-power
 # cores hold every step back (Core Ultra 7 255H: 38 s for a sentence with all
@@ -26,7 +27,8 @@ REF_SECONDS = 10.0  # the model only uses the first 10 s of a reference
 FORMATS = {  # output extension -> ffmpeg encoder options
     ".wav": [],
     ".mp3": ["-c:a", "libmp3lame", "-q:a", "2"],
-    ".ogg": ["-c:a", "libvorbis", "-q:a", "6"],
+    # Opus, not Vorbis: WhatsApp and other messengers reject Ogg Vorbis files
+    ".ogg": ["-c:a", "libopus", "-b:a", "96k"],
     ".opus": ["-c:a", "libopus", "-b:a", "96k"],
     ".flac": ["-c:a", "flac"],
     ".m4a": ["-c:a", "aac", "-b:a", "160k"],
@@ -58,6 +60,15 @@ LANGS = {
 }
 
 
+def tell(msg: str, stream=None) -> None:
+    """print() that never stops the work: the terminal or window that started
+    it may be gone (Ctrl+C while closing it) and the result still gets saved."""
+    try:
+        print(msg, file=stream or sys.stderr, flush=True)
+    except OSError:
+        pass
+
+
 def fail(msg: str, code: int = 1) -> int:
     print(f"voice-clone: {msg}", file=sys.stderr)
     return code
@@ -67,6 +78,13 @@ def fail(msg: str, code: int = 1) -> int:
 
 def ref_path(name: str) -> str:
     return os.path.join(REF_DIR, name + ".wav")
+
+
+def saved_name(name: str) -> str:
+    """A saved voice's name as typed ('anna' or 'anna.wav'); never a path
+    out of the library."""
+    name = name[:-4] if name.endswith(".wav") else name
+    return name if name and "/" not in name and not name.startswith(".") else "\0"
 
 
 def list_refs() -> list[str]:
@@ -111,11 +129,11 @@ def wav_seconds(path: str) -> float:
         with wave.open(path) as w:
             return w.getnframes() / w.getframerate()
     except (wave.Error, EOFError):  # float or 24-bit wav copied in by hand
-        r = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration",
-                            "-of", "csv=p=0", path], capture_output=True, text=True)
         try:
+            r = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration",
+                                "-of", "csv=p=0", path], capture_output=True, text=True)
             return float(r.stdout.strip())
-        except ValueError:
+        except (OSError, ValueError):
             return 0.0
 
 
@@ -129,9 +147,9 @@ def slugify(text: str) -> str:
 def decode(path: str):
     import numpy as np
 
-    r = subprocess.run(
-        ["ffmpeg", "-v", "error", "-nostdin", "-i", path, "-vn", "-ac", "1", "-ar", str(SR),
-         "-f", "f32le", "-"],
+    r = subprocess.run(  # absolute: "12:30 kayit.wav" is not an ffmpeg protocol
+        ["ffmpeg", "-v", "error", "-nostdin", "-i", os.path.abspath(path), "-vn", "-ac", "1",
+         "-ar", str(SR), "-f", "f32le", "-"],
         capture_output=True,
     )
     if r.returncode != 0 or not r.stdout:
@@ -213,21 +231,29 @@ def write_wav(path: str, x) -> None:
         w.writeframes(pcm.tobytes())
 
 
-def quality_notes(clip, db) -> list[str]:
+QUALITY = {  # flag -> (short label for 'list', note for 'add')
+    "clean": ("clean", "clean"),
+    "noise": ("some noise", "some background noise (usually fine)"),
+    "noisy": ("noisy", "noisy: the clone may copy the noise; a cleaner recording works better"),
+    "short": ("short", "short: 10+ seconds of speech gives a closer match"),
+    "clipping": ("clipping", "distorted (clipping): the recording is too loud"),
+}
+
+
+def quality_flags(clip, db) -> list[str]:
     import numpy as np
 
     floor = float(np.percentile(db, 5))
-    if floor < -55:
-        notes = ["clean"]
-    elif floor < -35:
-        notes = ["some background noise (usually fine)"]
-    else:
-        notes = ["noisy: the clone may copy the noise; a cleaner recording works better"]
+    flags = ["clean" if floor < -55 else "noise" if floor < -35 else "noisy"]
     if len(clip) / SR < 6:
-        notes.append("short: 10+ seconds of speech gives a closer match")
+        flags.append("short")
     if (np.abs(clip) > 0.99).mean() > 0.001:
-        notes.append("distorted (clipping): the recording is too loud")
-    return notes
+        flags.append("clipping")
+    return flags
+
+
+def quality_notes(clip, db) -> list[str]:
+    return [QUALITY[f][1] for f in quality_flags(clip, db)]
 
 
 # ---------------------------------------------------------------- commands
@@ -247,9 +273,12 @@ def cmd_add(a) -> int:
     if total < 3:
         return fail(f"recording is only {total:.1f} s; at least 3 s (ideally 10-15 s) is needed")
     db = frame_db(x)
+    if a.length is not None and not a.length > 0:  # also catches nan
+        return fail("--length must be a number of seconds (5-10)")
     length = min(max(a.length or REF_SECONDS, 5.0), REF_SECONDS)
-    if a.start is not None and not 0 <= a.start < total:
-        return fail(f"--start {a.start} is outside the recording (0-{total:.1f} s)")
+    if a.start is not None and not 0 <= a.start <= total - 3:
+        return fail(f"--start {a.start:g} leaves less than 3 s of the recording "
+                    f"(it is {total:.1f} s long)")
     s, e = pick_window(db, length, a.start)
     clip = x[int(s * FRAME * SR) : int(e * FRAME * SR)]
 
@@ -273,29 +302,60 @@ def cmd_list(a) -> int:
         print("No voices yet. Add one:  voice-clone add FILE")
         return 0
     default = get_default()
-    w = max(len(r) for r in refs)
+    rows = []
     for r in refs:
+        try:
+            x = decode(ref_path(r))
+            label = ", ".join(QUALITY[f][0] for f in quality_flags(x, frame_db(x)))
+            secs = len(x) / SR
+        except (SystemExit, OSError):  # unreadable file, or no ffmpeg
+            label, secs = "unreadable", wav_seconds(ref_path(r))
+        rows.append((r, secs, label))
+    w = max(len(r) for r in refs)
+    lw = max(len(label) for _, _, label in rows)
+    for r, secs, label in rows:
         mark = "  (default)" if r == default else ""
-        print(f"{r:<{w}}  {wav_seconds(ref_path(r)):5.1f} s{mark}")
+        print(f"{r:<{w}}  {secs:5.1f} s  {label:<{lw}}{mark}".rstrip())
     return 0
 
 
 def cmd_remove(a) -> int:
     rc = 0
     default = get_default()
-    for name in a.names:
-        name = name[:-4] if name.endswith(".wav") else name
+    removed = []
+    for typed in a.names:
+        name = saved_name(typed)
         if not os.path.isfile(ref_path(name)):
-            rc = fail(f"no voice named '{name}'")
+            rc = fail(f"no voice named '{typed}'")
             continue
         os.remove(ref_path(name))
         if name == default and os.path.exists(DEFAULT_FILE):
             os.remove(DEFAULT_FILE)
+        removed.append(name)
         print(f"Removed '{name}'.")
     new_default = get_default()
-    if default in a.names and new_default:
+    if default in removed and new_default:
         print(f"Default voice is now '{new_default}'.")
     return rc
+
+
+def cmd_rename(a) -> int:
+    old = saved_name(a.old)
+    new = slugify(a.new[:-4] if a.new.endswith(".wav") else a.new)
+    if not os.path.isfile(ref_path(old)):
+        return fail(f"no voice named '{a.old}'. Saved voices: {', '.join(list_refs()) or '-'}")
+    if new == old:
+        print(f"'{old}' already has that name.")
+        return 0
+    if os.path.exists(ref_path(new)) and not a.force:
+        return fail(f"a voice named '{new}' already exists. "
+                    f"Give another name, or add --force to replace it.")
+    was_default = get_default() == old
+    os.replace(ref_path(old), ref_path(new))
+    if was_default:
+        set_default(new)
+    print(f"Renamed '{old}' to '{new}'." + (" It is still the default voice." if was_default else ""))
+    return 0
 
 
 def cmd_default(a) -> int:
@@ -303,9 +363,9 @@ def cmd_default(a) -> int:
         d = get_default()
         print(d or "No voices yet. Add one:  voice-clone add FILE")
         return 0
-    name = a.name[:-4] if a.name.endswith(".wav") else a.name
+    name = saved_name(a.name)
     if not os.path.isfile(ref_path(name)):
-        return fail(f"no voice named '{name}'. Saved voices: {', '.join(list_refs()) or '-'}")
+        return fail(f"no voice named '{a.name}'. Saved voices: {', '.join(list_refs()) or '-'}")
     set_default(name)
     print(f"Default voice is now '{name}'.")
     return 0
@@ -319,7 +379,7 @@ def cmd_default(a) -> int:
 # says when it finished reading (measured: real speech ends within ~0.12 s
 # of that point), so the tail is cut at the first lasting drop there.
 
-CPS = 16.0         # typical characters per second of generated speech
+CPS = 16.0         # typical characters per second of generated speech (Latin letters)
 CF = 0.01          # 10 ms analysis frames
 TAIL_GAP = 0.3     # silence that can precede a tail artifact
 MAX_PAUSE = 0.6    # pauses inside a sentence longer than this ...
@@ -333,6 +393,9 @@ ABBREVIATIONS = {
     "mr", "mrs", "ms", "jr", "sr", "st", "vol", "fig", "e.g", "i.e", "inc", "co", "approx",
 }
 NUMBER_PREFIXES = {"no", "nr", "tel"}  # "No. 5", "Tel. 0212 ..."
+# ... but these are also verbs/nouns ("Bekle ve gör.", "İçeri sok."): only
+# the capitalized abbreviation ("Öğr. Gör.", "Sok.", "Av.") keeps a sentence open
+CAPITAL_ONLY = {"gör", "sok", "av"}
 
 
 def tr_lower(s: str) -> str:
@@ -350,13 +413,14 @@ def is_sentence_end(before: str, after: str) -> bool:
         return True  # ! ? always do
     if re.fullmatch(r"\s*\d+\.", before):
         return False  # a bare number can't be a sentence: "1. Dünya Savaşı"
-    word = tr_lower(before.rstrip(".").rsplit(None, 1)[-1] if before.strip(". ") else "")
-    word = word.lstrip("\"'([«“")
-    if word in ABBREVIATIONS:
+    typed = (before.rstrip(".").rsplit(None, 1)[-1] if before.strip(". ") else "")
+    typed = typed.lstrip("\"'([«“")
+    word = tr_lower(typed)
+    if word in ABBREVIATIONS and (word not in CAPITAL_ONLY or typed[:1].isupper()):
         return False
     if word in NUMBER_PREFIXES and nxt.isdigit():
         return False
-    if len(word) == 1 and word.isalpha():  # initial: "M. Kemal"
+    if len(word) == 1 and typed.isupper():  # initial: "M. Kemal" (not "Evet, o. Sonra")
         return False
     if word.isdigit() and nxt.islower():  # ordinal: "3. sınıf"
         return False
@@ -364,6 +428,10 @@ def is_sentence_end(before: str, after: str) -> bool:
 
 
 BULLET = re.compile(r"^[-*•·–—]\s+")
+# a line that ends with one of these goes on in the next line, it is no heading
+CONTINUES = {"ve", "ile", "ama", "fakat", "ancak", "veya", "ya", "de", "da", "ki", "için",
+             "gibi", "kadar", "çok", "en", "daha", "her", "bu", "şu", "o",
+             "and", "or", "but", "the", "a", "an", "of", "to", "in", "on", "with", "for"}
 INVISIBLE = dict.fromkeys(map(ord, "\u00ad\u200b\u2060\ufeff"))  # soft hyphen, zero-width
 ENGLISH = {"the", "and", "is", "are", "you", "your", "to", "of", "it", "this", "that",
            "with", "for", "have", "has", "was", "be", "will", "not", "my", "we", "on"}
@@ -405,6 +473,8 @@ def text_blocks(text: str) -> list[str]:
         if not nxt:
             continue
         heading = (len(ln) < 60 and not ln.endswith((",", ";", "-", "("))
+                   and not (ln.rsplit(None, 1)[-1].islower()
+                            and ln.rsplit(None, 1)[-1] in CONTINUES)
                    and (nxt[0].isupper() or nxt[0].isdigit()))
         if heading or starts_item[i + 1]:
             blocks.append(" ".join(cur))
@@ -414,15 +484,26 @@ def text_blocks(text: str) -> list[str]:
     return blocks
 
 
+HAN = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
+KANA_HANGUL = re.compile(r"[\u3040-\u30ff\u1100-\u11ff\u3130-\u318f\uac00-\ud7af]")
+
+
+def speech_len(text: str) -> int:
+    """Characters weighted by how long they take to say, in Latin letters: a
+    Chinese character is a syllable (~3 letters), kana and Hangul ~2 (measured)."""
+    return len(text) + 2 * len(HAN.findall(text)) + len(KANA_HANGUL.findall(text))
+
+
 def split_text(text: str, limit: int = 220) -> list[tuple[str, bool]]:
     """Sentences generated one by one, each flagged if it ends a sentence.
     Abbreviations, initials and ordinals don't end a sentence; very long
-    sentences are broken at a comma, else at a space, else hard."""
+    sentences (over `limit`, in speech_len) are broken at a comma, else at a
+    space, else hard."""
     sentences = []
     for block in text_blocks(text):
         block = re.sub(r"\s+", " ", block).strip()
         start = 0
-        for m in re.finditer(r"[.!?…]+(?=\s)", block):
+        for m in re.finditer(r"[.!?…]+(?=\s)|[。！？]+", block):  # 。 needs no space
             if is_sentence_end(block[start : m.end()], block[m.end() :].lstrip()):
                 sentences.append(block[start : m.end()])
                 start = m.end()
@@ -430,12 +511,18 @@ def split_text(text: str, limit: int = 220) -> list[tuple[str, bool]]:
 
     chunks: list[tuple[str, bool]] = []
     for p in (s.strip() for s in sentences):
-        while len(p) > limit:
-            cut = p.rfind(",", 0, limit)
-            if cut <= 40:
-                cut = p.rfind(" ", 0, limit)
+        while speech_len(p) > limit:
+            room, n = len(p), 0
+            for i, ch in enumerate(p):  # the characters that fit in the limit
+                n += speech_len(ch)
+                if n > limit:
+                    room = i
+                    break
+            cut = max(p.rfind(c, 0, room) for c in ",;，、；")
+            if cut <= room // 5:
+                cut = p.rfind(" ", 0, room)
             if cut <= 0:  # no comma or space at all (e.g. a long link)
-                cut = limit - 1
+                cut = room - 1
             chunks.append((p[: cut + 1].strip(), False))
             p = p[cut + 1 :].strip()
         if p:
@@ -469,8 +556,8 @@ def speech_segments(db, floor: float) -> list[list[int]]:
 def end_by_alignment(db, chars: int, text_done: float | None) -> int | None:
     """Frame where speech stops right after the model finished reading the
     text (alignment point): the first drop of >=50 ms (18 dB under the speech
-    level) within -0.15 ... +0.6 s of that point. A short burst right after
-    the drop (release of a final consonant, e.g. the d in 'received') is kept."""
+    level) within -0.15 ... +0.6 s of that point, moved past what still
+    belongs to the last word (last_piece) and its fade-out."""
     import numpy as np
 
     if text_done is None or text_done < 0.4 * expected_seconds(chars):
@@ -490,6 +577,46 @@ def end_by_alignment(db, chars: int, text_done: float | None) -> int | None:
         j = min(len(db), i + frames)
         return bool(quiet[i:j].all())
 
+    def last_piece(i: int) -> int:
+        """A weak sound at the very end can look like the drop: the s in
+        'ye-sin' is quiet and 'in' comes after it (and can be as weak as a
+        breath, so loudness can't tell them apart); a final k or t is a short
+        burst after a closure. Up to two pieces of sound that come back within
+        0.2 s and last at most 0.45 s belong to the last word when a real pause
+        (150 ms) follows; after 100-150 ms of quiet a piece is kept and the next
+        one looked at. A piece that runs into the end of the audio is kept (the
+        model stopped right after the word: 'artık ye-ter'). Anything longer is
+        the tail artifact; keeping a breath is better than cutting a syllable."""
+        end = cur = i
+        for _ in range(2):
+            k = next((k for k in range(cur + 1, min(len(db), cur + 21))
+                      if not quiet[k] and db[k] >= db[cur:k].min() + 10), None)
+            if k is None or (k - done) * CF > 0.5:
+                break
+            m = k
+            while m < len(db) and not quiet_run(m, 3):
+                m += 1
+            if (m - k) * CF > 0.45:
+                break  # too long: the tail artifact
+            if m + 15 > len(db):  # it runs into the end of the audio
+                end = len(db)
+                break
+            if quiet_run(m, 15):
+                end = m
+                break
+            if quiet_run(m, 10):
+                end = m  # 'd' ... breath: keep the d, look on
+            cur = m
+        return end
+
+    def fade_out(j: int) -> int:
+        """Keep the last sound dying away (a nasal n, an s) instead of cutting it."""
+        start = j
+        while (j + 1 < len(db) and j - start < 25 and db[j + 1] <= db[j] + 1.5
+               and db[j + 1] > level - 42):
+            j += 1
+        return j
+
     i, i1 = max(done - int(0.15 / CF), 0), min(len(db), done + int(0.6 / CF))
     while i < i1:
         if quiet[i] and quiet_run(i, 5):
@@ -501,24 +628,15 @@ def end_by_alignment(db, chars: int, text_done: float | None) -> int | None:
             if r < done:
                 i = r
                 continue
-            # a release burst within 160 ms, then quiet again: keep the burst
-            for k in range(i + 1, min(len(db), i + 16)):
-                if not quiet[k] and db[k] >= db[i:k].min() + 12:
-                    m = k
-                    while m < len(db) and not quiet[m] and m - k < 8:
-                        m += 1
-                    if m < len(db) and quiet_run(m, 10):
-                        return m
-                    break
-            return i
+            return fade_out(last_piece(i))
         i += 1
     return None
 
 
-def end_by_pause(db, chars: int) -> int | None:
-    """Fallback without alignment: a pause after most of the expected speech,
-    followed by something too long for what is left of the text or much
-    quieter than the speech."""
+def end_by_pause(db, chars: int, not_before: float = 0.0) -> int | None:
+    """Fallback without alignment: a pause after most of the expected speech
+    (and not before `not_before` seconds), followed by something too long for
+    what is left of the text or much quieter than the speech."""
     import numpy as np
 
     floor = max(float(np.percentile(db, 95)) - 35, -60)
@@ -531,7 +649,7 @@ def end_by_pause(db, chars: int) -> int | None:
         if (g1 - g0) * CF < TAIL_GAP:
             continue
         d = (g0 - first) * CF
-        if d < 0.6 * e:  # too early: a pause inside the sentence
+        if d < 0.6 * e or g0 * CF < not_before:  # too early: a pause inside the sentence
             continue
         before, rest = db[first:g0], db[g1:]
         lvl_before = float(np.percentile(before[before > floor], 90))
@@ -546,7 +664,9 @@ def end_by_pause(db, chars: int) -> int | None:
 def find_tail(db, chars: int, text_done: float | None = None) -> int | None:
     """Frame where the tail artifact starts, or None if the ending is clean."""
     t = end_by_alignment(db, chars, text_done)
-    return t if t is not None else end_by_pause(db, chars)
+    if t is not None:
+        return t
+    return end_by_pause(db, chars, text_done or 0.0)  # not where it was still reading
 
 
 def clean_chunk(w, chars: int, text_done: float | None = None):
@@ -604,6 +724,28 @@ def play(path: str) -> None:
         subprocess.run(["ffplay", "-v", "error", "-nodisp", "-autoexit", path])
 
 
+def change_speed(x, speed: float):
+    """Faster or slower speech at the same pitch (ffmpeg atempo, made for
+    speech). On failure the audio is kept as it is, with a note."""
+    import numpy as np
+
+    if abs(speed - 1.0) < 1e-3 or x.size == 0:
+        return x
+    try:
+        r = subprocess.run(["ffmpeg", "-v", "error", "-nostdin", "-f", "f32le", "-ar", str(SR),
+                            "-ac", "1", "-i", "-", "-af", f"atempo={speed:.4f}", "-f", "f32le", "-"],
+                           input=np.ascontiguousarray(x, dtype=np.float32).tobytes(),
+                           capture_output=True)
+        if r.returncode == 0 and r.stdout:
+            return np.frombuffer(r.stdout, dtype=np.float32).copy()
+        why = r.stderr.decode(errors="replace").strip().splitlines()
+    except OSError as e:
+        why = [str(e)]
+    tell(f"note: could not change the speed ({why[-1] if why else 'ffmpeg failed'}); "
+         "saved at normal speed")
+    return x
+
+
 def set_level(x):
     """Same loudness for every output: voiced parts at TARGET_DB, no clipping."""
     import numpy as np
@@ -627,12 +769,19 @@ def save_audio(path: str, x) -> None:
     os.close(fd)
     try:
         write_wav(tmp, x)
-        r = subprocess.run(["ffmpeg", "-v", "error", "-nostdin", "-y", "-i", tmp,
-                            *FORMATS[ext], path], capture_output=True)
-        if r.returncode != 0:
-            keep = os.path.splitext(path)[0] + ".wav"
+        try:
+            r = subprocess.run(["ffmpeg", "-v", "error", "-nostdin", "-y", "-i", tmp,
+                                *FORMATS[ext], os.path.abspath(path)], capture_output=True)
+            why = r.stderr.decode(errors="replace").strip().splitlines() if r.returncode else None
+        except OSError as e:  # no ffmpeg
+            why = [str(e)]
+        if why is not None:
+            if os.path.exists(path):  # half-written
+                os.remove(path)
+            base, keep, k = os.path.splitext(path)[0], os.path.splitext(path)[0] + ".wav", 2
+            while os.path.exists(keep):  # never overwrite another file
+                keep, k = f"{base}-{k}.wav", k + 1
             shutil.move(tmp, keep)
-            why = r.stderr.decode(errors="replace").strip().splitlines()
             raise SystemExit(f"voice-clone: could not encode {ext}"
                              + (f" ({why[-1]})" if why else "") + f"; saved as {keep}")
     finally:
@@ -676,6 +825,7 @@ LIMITS = [  # option, attribute, lowest, highest
     ("-c/--cfg", "cfg", 0.0, 1.0),
     ("-t/--temperature", "temperature", 0.05, 2.0),
     ("--pause", "pause", 0.0, 5.0),
+    ("--speed", "speed", 0.5, 2.0),
     ("-n/--takes", "takes", 1, 20),
     ("--retries", "retries", 0, 5),
 ]
@@ -709,6 +859,8 @@ def cmd_say(a) -> int:
     bad = check_limits(a)
     if bad:
         return fail(bad)
+    if a.seed is not None and not 0 <= a.seed < 2 ** 63 - 100:
+        return fail("--seed must be a whole number from 0 up")
     ref_name = a.ref or get_default()
     if ref_name is None:
         return fail("no voices yet. Add one first:  voice-clone add FILE")
@@ -719,7 +871,11 @@ def cmd_say(a) -> int:
     if a.text == ["-"]:
         if sys.stdin.isatty():
             print("type the text, then Ctrl+D on a new line", file=sys.stderr)
-        text = sys.stdin.read()
+        raw = sys.stdin.buffer.read()
+        try:
+            text = raw.decode("utf-8-sig")
+        except UnicodeDecodeError:  # an old Windows Turkish text file
+            text = raw.decode("cp1254", errors="replace")
     else:
         text = " ".join(a.text)
     text = clean_input(text)
@@ -798,14 +954,22 @@ def cmd_say(a) -> int:
     def generate(chunk: str, ends_sentence: bool):
         """-> (audio, seconds of tail removed, whole text read?)"""
         said = chunk
-        if ends_sentence and said[-1] in ",:;":
+        greek_q = a.lang == "el" and said.endswith(";")  # Greek ; is a question mark
+        if ends_sentence and said[-1] in ",:;" and not greek_q:
             said = said[:-1] + "."  # "Malzemeler:" is said like the end of a sentence
+        if a.exclaim and ends_sentence:  # "." -> "!": higher, more forceful (measured)
+            if unicodedata.category(said[-1])[0] in "LMN":  # no end mark (Hindi ends in a mark)
+                said += "！" if HAN.search(said) or KANA_HANGUL.search(said) else "!"
+            elif said.endswith("。"):
+                said = said[:-1] + "！"
+            elif said.endswith(".") and not said.endswith(".."):
+                said = said[:-1] + "!"
         if a.lang == "tr":
             # The model lowercases text the English way (I -> i, İ -> i + dot),
             # so 'IŞIK' was read 'işik'. The leading space stops it from
             # capitalizing the first letter (ı -> I -> i).
             from tr_text import tr_lower
-            said = " " + tr_lower(chunk)
+            said = " " + tr_lower(said)
         w = model.generate(said, language_id=a.lang, exaggeration=a.exaggeration,
                            cfg_weight=a.cfg, temperature=a.temperature)
         w = w.squeeze(0).cpu().numpy().astype(np.float32)
@@ -817,7 +981,7 @@ def cmd_say(a) -> int:
         done = float(done) * 0.04 if done is not None else None  # 25 speech tokens per second
         if a.raw:
             return w, 0.0, True
-        return (*clean_chunk(w, len(chunk), done), complete)
+        return (*clean_chunk(w, speech_len(chunk), done), complete)
 
     def speak(pieces: list) -> None:
         """Generate every chunk into pieces (filled as it goes, so a Ctrl+C
@@ -829,8 +993,8 @@ def cmd_say(a) -> int:
             for attempt in range(1 if a.raw else 1 + max(a.retries, 0)):
                 w, cut, complete = generate(chunk, ends_sentence)
                 dur = len(w) / SR
-                ok = a.raw or (complete and duration_ok(dur, len(chunk)))
-                off = abs(math.log(max(dur, 0.05) / expected_seconds(len(chunk))))
+                ok = a.raw or (complete and duration_ok(dur, speech_len(chunk)))
+                off = abs(math.log(max(dur, 0.05) / expected_seconds(speech_len(chunk))))
                 if best is None or (ok, complete, -off) > (best[0], best[1], -best[2]):
                     best = (ok, complete, off, w, cut)
                 if ok or attempt == max(a.retries, 0):
@@ -859,7 +1023,7 @@ def cmd_say(a) -> int:
             if k < len(pieces) - 1:
                 gap = a.pause if ends_sentence else a.pause / 2
                 audio.append(np.zeros(int(SR * max(gap, 0)), dtype=np.float32))
-        audio = np.concatenate(audio)
+        audio = change_speed(np.concatenate(audio), a.speed)
         if not a.raw:
             return set_level(audio)
         peak = float(np.abs(audio).max()) if audio.size else 0.0
@@ -877,15 +1041,14 @@ def cmd_say(a) -> int:
         except KeyboardInterrupt:
             interrupted = True
             if pieces:
-                print(f"\ninterrupted; saving the {len(pieces)} finished sentence(s) "
-                      f"of {len(chunks)}", file=sys.stderr)
+                tell(f"\ninterrupted; saving the {len(pieces)} finished sentence(s) "
+                     f"of {len(chunks)}")
             else:
-                print("\ninterrupted" + ("" if saved else "; nothing finished yet, nothing saved"),
-                      file=sys.stderr)
+                tell("\ninterrupted" + ("" if saved else "; nothing finished yet, nothing saved"))
         if pieces:
             save_audio(out, assemble(pieces))
             saved.append((out, seed))
-            print(out)
+            tell(out, sys.stdout)
         if interrupted:
             break
 
@@ -924,7 +1087,7 @@ def files_table() -> str:
 USAGE = """\
 voice-clone [options] "TEXT"       speak TEXT in a saved voice
        voice-clone add FILE [NAME]        save a voice from any recording
-       voice-clone list | default NAME | remove NAME"""
+       voice-clone list | default NAME | rename OLD NEW | remove NAME"""
 
 DESCRIPTION = """\
 Speak any text in the voice of a reference recording.
@@ -953,6 +1116,11 @@ SPEAKING
       Any recording, without saving it: its cleanest 10 s is used.
   voice-clone -e 0.8 -c 0.3 "This is great news!"
       Livelier, more emphatic delivery.
+  voice-clone -e 1.0 -c 0.3 --exclaim "Bunu sana kaç kere söyledim."
+      Angry: every sentence is said as an exclamation, with strong emphasis.
+      An angry reference recording makes it angrier still.
+  voice-clone --speed 1.2 "Biraz daha hızlı."
+      Faster (or 0.8: slower) speech; the pitch stays the same.
   voice-clone -n 3 -p "Hoş geldin."
       Three different takes (..._take1/2/3.wav), played in order; keep the best.
   voice-clone --seed 7 "Same take every time."
@@ -971,7 +1139,9 @@ MANAGING VOICES
   voice-clone add talk.mp3 john --force --default
       Replace 'john' and use it when -r is not given.
   voice-clone list
-      Saved voices, their length and which one is the default.
+      Saved voices, their length, quality and which one is the default.
+  voice-clone rename interview-2026-12-07-0-36 teacher
+      Give a saved voice a shorter name.
   voice-clone default john
       Voice used when -r is not given.
   voice-clone remove john
@@ -1071,6 +1241,9 @@ def build_parser() -> argparse.ArgumentParser:
     g.add_argument("-p", "--play", action="store_true", help="play the result when done")
     g.add_argument("--pause", type=float, default=0.4, metavar="SEC",
                    help="silence between sentences in seconds (default: 0.4)")
+    g.add_argument("--speed", type=float, default=1.0, metavar="0.5-2.0",
+                   help="speaking speed of the saved audio, pitch unchanged: 0.8 is slower, "
+                        "1.25 faster (default: 1.0); pauses scale with it")
     d = sp.add_argument_group("delivery")
     d.add_argument("-e", "--exaggeration", type=float, default=0.5, metavar="0.25-1.0",
                    help="emotion/emphasis; higher is livelier and faster (default: 0.5)")
@@ -1080,6 +1253,9 @@ def build_parser() -> argparse.ArgumentParser:
     d.add_argument("-t", "--temperature", type=float, default=0.8, metavar="0.3-1.2",
                    help="randomness; lower is steadier but flatter, higher is livelier but "
                         "error-prone (default: 0.8)")
+    d.add_argument("--exclaim", action="store_true",
+                   help="say every sentence as an exclamation (. is read as !): louder and "
+                        "more forceful; with -e 1.0 -c 0.3 it sounds angry")
     d.add_argument("--seed", type=int, default=None, metavar="N",
                    help="fixed seed; reproduces the same audio with the same settings "
                         "(every run prints the seed it used)")
@@ -1118,6 +1294,14 @@ def build_parser() -> argparse.ArgumentParser:
                         description="Show the default voice, or set it to NAME.")
     df.add_argument("name", nargs="?", help="saved voice to use when -r is not given")
     df.set_defaults(func=cmd_default)
+
+    mv = sub.add_parser("rename", prog="voice-clone rename", aliases=["mv"],
+                        help="rename a saved voice", description="Give a saved voice a new name.")
+    mv.add_argument("old", metavar="OLD")
+    mv.add_argument("new", metavar="NEW")
+    mv.add_argument("-f", "--force", action="store_true",
+                    help="replace a saved voice that already has the new name")
+    mv.set_defaults(func=cmd_rename)
 
     rm = sub.add_parser("remove", prog="voice-clone remove", aliases=["rm"], help="delete saved voices",
                         description="Delete saved voices. The original recordings are not touched.")

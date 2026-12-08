@@ -1,8 +1,10 @@
 # voice-clone
 
 Speak any text in the voice of a short reference recording, from the
-command line. Runs on the CPU; after the one-time model download nothing
-leaves your machine.
+**VoiceCloner** window or the `voice-clone` command. Runs on the CPU; after
+the one-time model download nothing leaves your machine.
+
+![VoiceCloner: voice with preview player, style and speed, text, results](docs/voicecloner.png)
 
 Built on [Chatterbox Multilingual](https://github.com/resemble-ai/chatterbox)
 (Resemble AI, MIT license, 23 languages), with extra work for Turkish and for
@@ -18,7 +20,8 @@ voice-clone -r john -p "Merhaba, nasılsın?"      # make it speak (-p plays it)
 - **Voice library.** `add` takes any file ffmpeg can read and keeps its
   cleanest 10 seconds of speech: it starts and ends in a pause, and skips
   silence, steady noise and hum. It also reports the recording quality.
-  `list`, `default` and `remove` manage the saved voices.
+  `list` (with each voice's length and quality), `default`, `rename` and
+  `remove` manage the saved voices.
 - **Clean joins.** Chatterbox often keeps going after a sentence ends
   (breath, hiss, babble, sometimes louder than the speech). Each sentence is
   generated on its own and cut where the model's text alignment says the
@@ -40,12 +43,20 @@ voice-clone -r john -p "Merhaba, nasılsın?"      # make it speak (-p plays it)
   Capital I and İ are lowercased the Turkish way; upstream reads `IŞIK` as
   "işik". Add `--literal` to read the text exactly as written.
 - **Sentence splitting.** Abbreviations, initials and ordinals do not end a
-  sentence, and headings and list items stay apart. Characters the model
+  sentence, and headings and list items stay apart. Chinese and Japanese
+  split at 。！？ and get their own pacing checks. Characters the model
   cannot read, such as emoji, are left out.
+- **Speed and delivery.** `--speed 1.25` (0.5–2.0) makes the result faster
+  or slower at the same pitch. `--exclaim` says every sentence as an
+  exclamation; with `-e 1.0 -c 0.3` it sounds angry. In the window these are
+  the **Speed** slider and the **Angry** style.
 - **Practical options.** `-n 3` makes several takes to pick from, and every
   run prints its seed, so `--seed N` reproduces a take exactly. Output can be
-  `.mp3`, `.ogg`, `.opus`, `.flac` or `.m4a`. Ctrl+C keeps the finished
-  sentences. Tab completion is included.
+  `.mp3`, `.ogg` (Opus, which WhatsApp accepts), `.opus`, `.flac` or `.m4a`.
+  Ctrl+C keeps the finished sentences. Tab completion is included.
+- **A window.** `VoiceCloner` does all of this without the command line:
+  a voice list with quality labels, a player for the voice and for the
+  results, styles, speed, and results you can drag into a chat (see below).
 - **Faster on hybrid CPUs.** It uses 6 threads instead of every core. On a
   Core Ultra 7 255H this took a sentence from 38 s down to 17 s.
 
@@ -54,6 +65,7 @@ voice-clone -r john -p "Merhaba, nasılsın?"      # make it speak (-p plays it)
 - Linux on x86-64. Tested on Devuan 6, which is based on Debian 13.
 - Python 3.10 – 3.13 with the `venv` module, and `ffmpeg`.
 - Optional: `paplay` or `mpv` for `-p`.
+- For the window: GTK 3 for Python (`python3-gi`, `gir1.2-gtk-3.0`).
 - About 2 GB of disk for the Python environment and 3 GB for the model.
 - No GPU: the CPU-only build of PyTorch is installed.
 
@@ -61,6 +73,7 @@ On Debian or Ubuntu:
 
 ```sh
 sudo apt install python3-venv ffmpeg
+sudo apt install python3-gi gir1.2-gtk-3.0   # only for the window
 ```
 
 ## Install
@@ -71,19 +84,43 @@ cd voice-clone
 ./install.sh
 ```
 
-`install.sh` creates `venv/` inside the clone and links `voice-clone` into
-`~/.local/bin`. It also installs tab completion, which works in new terminals.
-Run it again to repair or update.
+`install.sh` creates `venv/` inside the clone and links `voice-clone` and
+`VoiceCloner` into `~/.local/bin`. It also adds a "VoiceCloner" menu
+entry and tab completion, which works in new terminals. Run it again to
+repair or update.
 
 The first `voice-clone` run downloads the model (~3 GB) into
 `~/.cache/huggingface`. Later runs work offline.
+
+## The window
+
+Run `VoiceCloner` (or "VoiceCloner" in the application menu). Pick a
+voice, type the text and press **Speak** (Ctrl+Enter). The voice list shows
+each voice's length and quality, warns about noisy or short ones, and the ×
+at the end of a row removes that voice. **Add voice…** saves a new voice
+from any recording or video; the ⋮ menu sets the default voice or renames
+one. Under the voice, its recording can be played with a seek line and a
+playback volume; the player in **Results** plays the results the same way.
+
+**Style** (Natural, Calm, Lively, Angry) sets the delivery in one click.
+Angry says every sentence as an exclamation with strong emphasis; the model
+has no real emotion switch, so an angry reference recording makes it angrier
+still. **Speed** makes the result faster or slower without changing the
+pitch. The exact emotion, pace and variation values, takes, seed and the
+rest are under **Options**. Each result can be played, shown in its folder,
+moved to the trash, or dragged straight into a chat or a folder. The
+settings are remembered in `~/.config/voice-clone/gui.json`.
+
+The window drives the `voice-clone` command, so both give the same results;
+**Details** shows the exact command and its output.
 
 ## Usage
 
 ```sh
 voice-clone add talk.mp3 anna              # save a voice (best ~10 s is picked)
 voice-clone add talk.mp3 anna -s 95        # use the part starting at 1:35
-voice-clone list                           # saved voices and the default
+voice-clone list                           # saved voices, quality, the default
+voice-clone rename some-long-name anna     # shorter name for a saved voice
 voice-clone default anna                   # voice used when -r is not given
 
 voice-clone "Bugün hava çok güzel."        # default voice, Turkish
@@ -91,12 +128,16 @@ voice-clone -l en "Notification received." # English (23 languages, see -h)
 voice-clone -r anna -o hi.mp3 "Selam."     # pick voice and output file
 voice-clone -r ~/clip.m4a "Merhaba."       # any recording, without saving it
 voice-clone -n 3 -p "Hoş geldin."          # three takes, played in order
+voice-clone --speed 1.2 "Biraz hızlı."     # faster, same pitch
+voice-clone -e 1.0 -c 0.3 --exclaim "Yeter artık."   # angry delivery
 voice-clone - < script.txt                 # long text from a file
 ```
 
 `voice-clone -h` lists every option and gives tuning tips: `-e` for emotion,
-`-c` for pacing, `-t` for randomness and `--pause` for the gap between
-sentences. By default the output goes to `~/Downloads/clone_<time>.wav`.
+`-c` for pacing, `-t` for randomness, `--pause` for the gap between
+sentences, `--speed` for a faster or slower result (same pitch) and
+`--exclaim` for a forceful, angry delivery (with `-e 1.0 -c 0.3`). By
+default the output goes to `~/Downloads/clone_<time>.wav`.
 
 ### A good reference recording
 

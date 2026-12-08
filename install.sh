@@ -22,9 +22,13 @@ fi
 "$here/venv/bin/python" -m pip install --upgrade pip
 "$here/venv/bin/python" -m pip install -r "$here/requirements.txt"
 
-chmod +x "$here/voice-clone"
-mkdir -p "$HOME/.local/bin" "$HOME/.local/share/bash-completion/completions"
+chmod +x "$here/voice-clone" "$here/VoiceCloner"
+mkdir -p "$HOME/.local/bin" "$HOME/.local/share/bash-completion/completions" \
+    "$HOME/.local/share/applications"
 ln -sf "$here/voice-clone" "$HOME/.local/bin/voice-clone"
+ln -sf "$here/VoiceCloner" "$HOME/.local/bin/VoiceCloner"
+sed "s|^Exec=.*|Exec=\"$HOME/.local/bin/VoiceCloner\"|" "$here/VoiceCloner.desktop" \
+    > "$HOME/.local/share/applications/VoiceCloner.desktop"
 ln -sf "$here/completions/voice-clone.bash" \
     "$HOME/.local/share/bash-completion/completions/voice-clone"
 
@@ -33,6 +37,9 @@ echo "Installed. Open a new terminal for tab completion, then:"
 echo "  voice-clone add ~/path/to/recording.mp3 myvoice"
 echo "  voice-clone -p \"Merhaba, nasılsın?\""
 echo "The first run downloads the model (~3 GB) once."
+echo "Or open the window: VoiceCloner (also in the application menu)."
+python3 -c 'import gi; gi.require_version("Gtk", "3.0")' 2>/dev/null || echo \
+    "Note: the window needs GTK 3 for Python (Debian/Ubuntu: sudo apt install python3-gi gir1.2-gtk-3.0)."
 case ":$PATH:" in
     *":$HOME/.local/bin:"*) ;;
     *) echo "Note: add ~/.local/bin to your PATH." ;;

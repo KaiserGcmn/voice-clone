@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=VoiceCloner
+Comment=Speak any text in a saved voice, offline
+Exec=VoiceCloner
+Icon=audio-input-microphone
+Terminal=false
+Categories=AudioVideo;Audio;
+Keywords=voice;speech;tts;clone;
+StartupWMClass=VoiceCloner

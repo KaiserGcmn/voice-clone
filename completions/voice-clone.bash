@@ -16,8 +16,8 @@ _voice_clone() {
     local cur prev words cword
     _init_completion || return
 
-    local cmds="say add list remove default"
-    local say_opts="-r --ref -l --lang -o --out -f --force -n --takes -p --play --pause -e --exaggeration -c --cfg -t --temperature --seed --retries --raw --literal -h --help"
+    local cmds="say add list rename remove default"
+    local say_opts="-r --ref -l --lang -o --out -f --force -n --takes -p --play --pause -e --exaggeration -c --cfg -t --temperature --seed --speed --exclaim --retries --raw --literal -h --help"
     local add_opts="-s --start -L --length -d --default -f --force -h --help"
     local langs="ar da de el en es fi fr he hi it ja ko ms nl no pl pt ru sv sw tr zh"
     local media='@(wav|mp3|m4a|ogg|opus|flac|aac|wma|mp4|mkv|webm|mov|WAV|MP3|M4A|OGG|MP4)'
@@ -26,7 +26,7 @@ _voice_clone() {
     local cmd="" i
     for ((i = 1; i < cword; i++)); do
         case ${words[i]} in
-            say|add|list|ls|remove|rm|default) cmd=${words[i]}; break ;;
+            say|add|list|ls|rename|mv|remove|rm|default) cmd=${words[i]}; break ;;
             -*) ;;
             *) [ -z "$cmd" ] && cmd=say; break ;;
         esac
@@ -42,7 +42,7 @@ _voice_clone() {
             COMPREPLY=($(compgen -W "$langs" -- "$cur")); return ;;
         -o|--out)
             _filedir '@(wav|mp3|ogg|opus|flac|m4a)'; return ;;
-        --pause|-e|--exaggeration|-c|--cfg|-t|--temperature|--seed|--retries|-n|--takes|-s|--start|-L|--length)
+        --pause|--speed|-e|--exaggeration|-c|--cfg|-t|--temperature|--seed|--retries|-n|--takes|-s|--start|-L|--length)
             return ;;
     esac
 
@@ -62,7 +62,17 @@ _voice_clone() {
                 _filedir "$media"
             fi ;;
         remove|rm|default)
-            COMPREPLY=($(compgen -W "$(_voice_clone_voices)" -- "$cur")) ;;
+            if [[ $cur == -* ]]; then
+                COMPREPLY=($(compgen -W "-h --help" -- "$cur"))
+            else
+                COMPREPLY=($(compgen -W "$(_voice_clone_voices)" -- "$cur"))
+            fi ;;
+        rename|mv)  # only the old name is a saved voice
+            if [[ $cur == -* ]]; then
+                COMPREPLY=($(compgen -W "-f --force -h --help" -- "$cur"))
+            elif [ "$prev" = "$cmd" ]; then
+                COMPREPLY=($(compgen -W "$(_voice_clone_voices)" -- "$cur"))
+            fi ;;
     esac
 }
 complete -F _voice_clone voice-clone

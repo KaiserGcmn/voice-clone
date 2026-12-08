@@ -142,6 +142,7 @@ def join_suffix(words: str, suffix: str) -> str:
     """Attach an apostrophe suffix to spoken words: '5'te' -> 'beşte'."""
     if not suffix:
         return words
+    suffix = tr_lower(suffix)  # 5'TE
     if words.endswith("dört") and suffix[0] in "aeıioöuü":
         words = words[:-1] + "d"  # dördü, dörde
     return words + suffix
@@ -155,15 +156,25 @@ def harmonize(word: str, suffix: str) -> str:
     actually spoken: TL'ye -> liraya, kg'dan -> kilogramdan, kg'ı -> kilogramı."""
     if not suffix:
         return word
+    suffix, keep = tr_lower(suffix), ""  # TL'YE
+    if suffix.endswith("ken"):  # -ken never changes: kg'ken, TL'yken
+        suffix, keep = suffix[:-3], "ken"
     vowels = "aeıioöuü"
-    if word.endswith("dört") and suffix[0] in vowels:
+    if word.endswith("dört") and suffix[:1] in vowels and suffix:
         word = word[:-1] + "d"  # dördü
     ends_vowel = word[-1] in vowels
-    if not ends_vowel and len(suffix) > 1 and suffix[0] in "yns" and suffix[1] in vowels:
-        suffix = suffix[1:]  # buffer letter only follows a vowel
-    elif ends_vowel and suffix[0] in vowels:
+    # buffer letters only follow a vowel: kg'yle -> kilogramla, kg'sı -> kilogramı,
+    # but kg'sa, kg'sız keep their s
+    if not ends_vowel and suffix[:1] == "y":
+        suffix = suffix[1:]
+    elif not ends_vowel and suffix[:1] == "n" and suffix[1:2] in set(vowels):
+        suffix = suffix[1:]
+    elif (not ends_vowel and suffix[:1] == "s" and suffix[1:2] in set("ıiuü")
+          and not re.match(r"s[ıiuü]z", suffix)):
+        suffix = suffix[1:]
+    elif ends_vowel and (suffix[:1] in set(vowels) or (keep and not suffix)):
         suffix = "y" + suffix
-    if suffix[0] in "dt":
+    if suffix[:1] in ("d", "t"):
         suffix = ("t" if word[-1] in HARD else "d") + suffix[1:]
     out, prev = [], last_vowel(word)
     for ch in suffix:
@@ -174,7 +185,7 @@ def harmonize(word: str, suffix: str) -> str:
         if ch in vowels:
             prev = ch
         out.append(ch)
-    return word + "".join(out)
+    return word + "".join(out) + keep
 
 
 def roman_value(s: str) -> int | None:
@@ -226,8 +237,21 @@ def normalize_line(text: str) -> str:
     def iso_date(m):  # year-month-day
         words = say_date(int(m.group(3)), int(m.group(2)), m.group(1))
         return spoken(m, harmonize(words, m.group(4) or "")) if words else m.group(0)
-    t = re.sub(r"\b(\d{1,2})[./](\d{1,2})[./](\d{4}|\d{2})\b" + SUFFIX, date, t)
+    # (not inside a longer dotted number: 10.10.10.10 is an address)
+    t = re.sub(r"(?<![\d.])(\d{1,2})[./](\d{1,2})[./](\d{4})\b(?!\.\d)" + SUFFIX, date, t)
+    t = re.sub(r"(?<![\d.])(\d{2})[./](\d{2})[./](\d{2})\b(?!\.\d)" + SUFFIX, date, t)  # 07.12.26
+    t = re.sub(r"(?<![\d-])(\d{1,2})-(\d{1,2})-(\d{4})\b(?!-\d)" + SUFFIX, date, t)  # 07-12-2026
     t = re.sub(r"\b(\d{4})-(\d{2})-(\d{2})\b" + SUFFIX, iso_date, t)
+
+    # --- versions and addresses: 3.10.12, 192.168.1.1 -> "üç nokta on nokta on iki"
+    def dotted(m):
+        parts = m.group(1).split(".")
+        if len(parts[0]) <= 3 and all(len(p) == 3 for p in parts[1:]):
+            return m.group(0)  # 1.250.000: thousands
+        gap = " " if m.start() and m.string[m.start() - 1].isalpha() else ""  # v2.0.1
+        words = " nokta ".join(say_digits(p) for p in parts)
+        return gap + spoken(m, join_suffix(words, m.group(2) or ""))
+    t = re.sub(r"(?<![\d.])(\d+(?:\.\d+){2,})(?!\.?\d)" + SUFFIX, dotted, t)
 
     # --- times: 14:30, 09:05, saat 14.30
     def clock(m):
@@ -238,6 +262,10 @@ def normalize_line(text: str) -> str:
         return spoken(m, join_suffix(words, suf))
     t = re.sub(r"\b(\d{1,2}):(\d{2})\b" + SUFFIX, clock, t)
     t = re.sub(r"(?<=\b[Ss]aat )(\d{1,2})\.(\d{2})\b" + SUFFIX, clock, t)
+    def period_clock(m):  # 14.30'da, 09.00'a; not $4.50'den, %12.50'de, Ubuntu 22.04'te
+        return clock(m) if int(m.group(2)) % 5 == 0 else m.group(0)
+    t = re.sub(r"(?<![%$€£₺\d.])(?<![%$€£₺] )\b(\d{1,2})\.(\d{2})['’]([dt][ae]n?(?:ki)?|y?[ae])\b",
+               period_clock, t)
 
     # --- Roman ordinals: XX. yüzyıl, II. Mehmet, I. Dünya Savaşı (I-XXXIX only:
     #     CV., CD., XL. are abbreviations far more often than numbers)
@@ -250,7 +278,7 @@ def normalize_line(text: str) -> str:
     def arabic_ordinal(m):
         return m.group(1) + spoken(m, ordinal(say_digits(m.group(2))), 2)
     t = re.sub(r"(^|\s|\()(\d+)\.(?=\s+[a-zçğıöşü])", arabic_ordinal, t)
-    t = re.sub(r"(^|[.!?…]\s+)(\d+)\.(?=\s+[A-ZÇĞİÖŞÜ])", arabic_ordinal, t)
+    t = re.sub(r"(^\s*|[.!…]\s+)(\d+)\.(?=\s+[A-ZÇĞİÖŞÜ])", arabic_ordinal, t)
 
     # --- negative numbers and ranges
     t = re.sub(r"(?<=\d) ?[-–—] ?(?=\d)", " ", t)  # 3-4 kişi -> üç dört kişi
@@ -290,8 +318,8 @@ def normalize_line(text: str) -> str:
             cents = int(frac.ljust(2, "0"))
             if cents:
                 last = SUBUNIT[money]
-                return spoken(m, f"{say_int(int(whole))} {money} {say_int(cents)} "
-                                 + harmonize(last, suf or ""))
+                lira = f"{say_int(int(whole))} {money} " if int(whole) else ""
+                return spoken(m, f"{lira}{say_int(cents)} " + harmonize(last, suf or ""))
             return spoken(m, f"{say_int(int(whole))} " + harmonize(money, suf or ""))
         if frac is not None:
             words += f" {'virgül' if sep == ',' else 'nokta'} {say_digits(frac)}"
