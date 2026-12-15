@@ -13,6 +13,7 @@ clean, glitch-free output.
 ```sh
 voice-clone add ~/Downloads/recording.mp3 john   # save a voice from any audio/video file
 voice-clone -r john -p "Merhaba, nasılsın?"      # make it speak (-p plays it)
+voice-clone train john ~/Downloads/interview.mp3 # optional: learn it from minutes of speech
 ```
 
 ## What it adds on top of Chatterbox
@@ -22,6 +23,39 @@ voice-clone -r john -p "Merhaba, nasılsın?"      # make it speak (-p plays it)
   silence, steady noise and hum. It also reports the recording quality.
   `list` (with each voice's length and quality), `default`, `rename` and
   `remove` manage the saved voices.
+- **Training on a voice.** `train` learns a voice from minutes of its
+  speech instead of 10 seconds, which makes it sound closer and less
+  metallic. See [Training a voice](#training-a-voice).
+- **Natural rhythm.** The pause after a sentence depends on how it ends
+  (shorter inside a long sentence, longer after a question, trailing dots
+  or a paragraph) and varies a little each time. The gaps carry the same
+  faint background as the pauses inside the speech, instead of dead
+  silence that makes joined sentences sound gated.
+- **Breathing.** The voice breathes in where a speaker does: before it
+  starts, at a paragraph, at most sentence ends (seldom after a short one)
+  and, after a long stretch without air, at a comma. A
+  breath before a long sentence is deeper, and the pause around it is as
+  long as the breath needs. The breaths are the voice's own: `add` and
+  `train` take them out of the pauses of the recording (mouth clicks
+  turned down, other noises left out, the room's hiss taken off) and keep
+  them as `ref/NAME.breaths.wav` (listen to it); `breaths` does this for a
+  voice added earlier. A voice without breaths in its recording gets synthetic
+  ones. Chatterbox's own `[inhale]` tag does nothing in Turkish (tested).
+  `--breath 0.5` is softer, `--breath 0` turns them off; in the window it is
+  the **Breath** slider.
+- **Sentences said together.** Short sentences of one paragraph are spoken
+  in one go (up to about 10 seconds), so they link the way a speaker links
+  them. Read one by one, every sentence started from the same neutral pitch
+  and fell the same way at its end: measured, sentence pitch varied half as
+  much as in real speech. Chatterbox-TTS-Extended batches sentences for the
+  same reason.
+- **Pauses without punctuation.** In a long run of words with no comma, a
+  short breath is added where a speaker takes one: before words like
+  "çünkü", "ama", "yani" and after clause endings like "gelince",
+  "-dıktan sonra", "diye". `--no-breaks` turns it off.
+- **Held sounds allowed.** Chatterbox stops a sentence as soon as one 40 ms
+  speech sound repeats; real speech holds sounds all the time. Only 8
+  repeats in a row count as stuck here.
 - **Clean joins.** Chatterbox often keeps going after a sentence ends
   (breath, hiss, babble, sometimes louder than the speech). Each sentence is
   generated on its own and cut where the model's text alignment says the
@@ -57,8 +91,10 @@ voice-clone -r john -p "Merhaba, nasılsın?"      # make it speak (-p plays it)
 - **A window.** `VoiceCloner` does all of this without the command line:
   a voice list with quality labels, a player for the voice and for the
   results, styles, speed, and results you can drag into a chat (see below).
-- **Faster on hybrid CPUs.** It uses 6 threads instead of every core. On a
-  Core Ultra 7 255H this took a sentence from 38 s down to 17 s.
+- **Faster.** It uses one thread per physical core (at most 6) instead of
+  every logical CPU. On a 4-core i5-1145G7 a sentence went from 65 s to 53 s;
+  on a Core Ultra 7 255H from 38 s to 17 s. Set `VOICE_CLONE_THREADS` to
+  override.
 
 ## Requirements
 
@@ -122,6 +158,7 @@ voice-clone add talk.mp3 anna -s 95        # use the part starting at 1:35
 voice-clone list                           # saved voices, quality, the default
 voice-clone rename some-long-name anna     # shorter name for a saved voice
 voice-clone default anna                   # voice used when -r is not given
+voice-clone breaths anna talk.mp3          # take anna's breaths from a recording
 
 voice-clone "Bugün hava çok güzel."        # default voice, Turkish
 voice-clone -l en "Notification received." # English (23 languages, see -h)
@@ -135,9 +172,34 @@ voice-clone - < script.txt                 # long text from a file
 
 `voice-clone -h` lists every option and gives tuning tips: `-e` for emotion,
 `-c` for pacing, `-t` for randomness, `--pause` for the gap between
-sentences, `--speed` for a faster or slower result (same pitch) and
+sentences, `--breath` for how audible the breaths are, `--speed` for a
+faster or slower result (same pitch) and
 `--exclaim` for a forceful, angry delivery (with `-e 1.0 -c 0.3`). By
 default the output goes to `~/Downloads/clone_<time>.wav`.
+
+### Training a voice
+
+```sh
+voice-clone train anna interview.mp3              # about 5 minutes on the CPU
+voice-clone train anna part1.m4a part2.m4a -m 10  # more recordings, longer
+voice-clone -r anna --untrained "Merhaba."        # compare with the untrained voice
+```
+
+Chatterbox speaks in two steps: T3 turns the text into speech tokens, and
+S3Gen turns those into sound in the reference voice. From 10 seconds S3Gen
+can only approximate the timbre. `train` cuts the recordings into phrases,
+leaves out phrases of another voice, music or noise, and fits S3Gen to the
+rest with small low-rank (LoRA) layers; the original weights are not
+changed. It checks itself on phrases it does not train on and keeps the
+best step, so a longer run can not make it worse. It also averages the
+voice's speaker embeddings over all of its speech. Digital silence from a
+noise gate is not learned.
+
+The result, `ref/NAME.tune.pt` (a few MB), is used automatically whenever
+the voice speaks, also in the window (⋮ → **Train this voice…**). `list`
+marks trained voices. Training needs only the S3Gen part of the model
+(1 GB), uses one thread per CPU core, and 2-10 minutes of clear speech of
+one person works best.
 
 ### A good reference recording
 

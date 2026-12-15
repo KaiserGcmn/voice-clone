@@ -51,6 +51,9 @@ SLIDERS = [
      "Lower is steadier but flatter; higher is livelier but can skip or slur words."),
     ("pause", "Pause", 0.0, 1.5, 0.05, 0.4,
      "Silence between sentences, in seconds."),
+    ("breath", "Breath", 0.0, 2.0, 0.1, 1.0,
+     "How audible the breaths are, taken before sentences and in long pauses as a speaker "
+     "does. 0 turns them off."),
 ]
 # One-click delivery presets for the first three sliders. Chatterbox's own
 # advice: expressive speech = higher exaggeration and lower cfg; calmer =
@@ -67,6 +70,7 @@ WEAK = ("noisy", "short", "clipping")  # voice-clone list labels worth a warning
 DEFAULTS = {
     "voice": None, "lang": "tr", "format": "ogg", "folder": os.path.expanduser("~/Downloads"),
     "exaggeration": 0.5, "cfg": 0.5, "temperature": 0.8, "pause": 0.4, "speed": 1.0,
+    "breath": 1.0,
     "takes": 1, "literal": False, "raw": False, "play": True, "volume": 1.0,
     "size": [640, 760], "style": "",
 }
@@ -1069,6 +1073,7 @@ class Window(Gtk.ApplicationWindow):
         menu = Gtk.Menu()
         for label, cb in (("Make this the default voice", self.make_default),
                           ("Rename this voice…", self.rename_voice),
+                          ("Train this voice…", self.train_voice),
                           ("Remove this voice…", self.remove_voice),
                           ("Open the voices folder", lambda i: show_in_folder(vc.REF_DIR))):
             item = Gtk.MenuItem(label=label)
@@ -1409,6 +1414,75 @@ class Window(Gtk.ApplicationWindow):
 
         self.start_job(args, None, out.append, err.append, done, f"Adding the voice '{nm}'…")
 
+    def train_voice(self, *_):
+        """'voice-clone train': learn the selected voice from a longer recording."""
+        nm = self.voice_id()
+        if not nm or self.busy_with_voices():
+            return
+        d = Gtk.Dialog(title=f"Train the voice '{nm}'", transient_for=self, modal=True)
+        d.add_button("Cancel", Gtk.ResponseType.CANCEL)
+        ok = d.add_button("Train", Gtk.ResponseType.OK)
+        ok.get_style_context().add_class("suggested-action")
+        ok.set_sensitive(False)
+        grid = Gtk.Grid(column_spacing=10, row_spacing=8, margin=14)
+        d.get_content_area().add(grid)
+        grid.attach(self._label("Recording"), 0, 0, 1, 1)
+        chooser = Gtk.FileChooserButton(title="Choose a longer recording of this voice",
+                                        action=Gtk.FileChooserAction.OPEN, hexpand=True)
+        filt = Gtk.FileFilter()
+        filt.set_name("Audio and video")
+        filt.add_mime_type("audio/*")
+        filt.add_mime_type("video/*")
+        chooser.add_filter(filt)
+        if os.path.isdir(os.path.expanduser("~/Downloads")):
+            chooser.set_current_folder(os.path.expanduser("~/Downloads"))
+        chooser.connect("file-set", lambda c: ok.set_sensitive(bool(c.get_filename())))
+        grid.attach(chooser, 1, 0, 1, 1)
+        grid.attach(self._label("Minutes"), 0, 1, 1, 1)
+        minutes = Gtk.SpinButton.new_with_range(1, 60, 1)
+        minutes.set_value(5)
+        minutes.set_tooltip_text("Training time. It stops earlier when it stops getting better.")
+        grid.attach(minutes, 1, 1, 1, 1)
+        note = Gtk.Label(xalign=0, wrap=True, max_width_chars=52, label=(
+            "2-10 minutes of the same person talking. The voice then sounds closer "
+            "and less metallic. Other voices and music in the recording are left out."))
+        note.get_style_context().add_class("dim-label")
+        grid.attach(note, 0, 2, 2, 1)
+        d.show_all()
+        if d.run() != Gtk.ResponseType.OK:
+            d.destroy()
+            return
+        path, mins = chooser.get_filename(), int(minutes.get_value())
+        d.destroy()
+        out, err = [], []
+
+        def progress(line):
+            err.append(line)
+            self.log_line(line)
+            if line.startswith("  "):
+                self.set_status(f"Training '{nm}': {line.strip()}")
+
+        def done(code):
+            self.finish_job()
+            if code == 0:
+                self.quality.pop(nm, None)
+                self.load_quality()
+                gain = next((ln.strip() for ln in reversed(err) if "held-out loss" in ln
+                             and "->" in ln), "")
+                self.set_status(f"Voice '{nm}' trained.", kind="ok")
+                self.message(f"Voice '{nm}' trained",
+                             "\n".join([ln for ln in out if not ln.startswith("Try it:")]
+                                       + ([gain] if gain else [])))
+            else:
+                msg = next((ln for ln in reversed(err) if ln.startswith("voice-clone:")),
+                           err[-1] if err else f"exit code {code}")
+                self.set_status(msg.removeprefix("voice-clone: "), error=True)
+                self.message("Could not train the voice", msg.removeprefix("voice-clone: "),
+                             error=True)
+
+        self.start_job([CLI, "train", nm, path, "-m", str(mins)], None, out.append, progress,
+                       done, f"Training '{nm}' (up to {mins} min)…")
+
     # ------------------------------------------------------------ speaking
 
     def out_path(self, folder, text, ext, takes):
@@ -1462,7 +1536,7 @@ class Window(Gtk.ApplicationWindow):
         args = [CLI, "say", "-r", vc.ref_path(voice), "-l", self.lang.get_active_id(), "-o", out,
                 "-n", str(takes)]
         for key, flag in (("exaggeration", "-e"), ("cfg", "-c"), ("temperature", "-t"),
-                          ("pause", "--pause"), ("speed", "--speed")):
+                          ("pause", "--pause"), ("speed", "--speed"), ("breath", "--breath")):
             args += [flag, f"{self.scales[key].get_value():.2f}"]
         if seed:
             args += ["--seed", seed]
