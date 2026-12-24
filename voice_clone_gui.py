@@ -67,7 +67,8 @@ STYLES = [
     ("angry", "Angry", {"exaggeration": 1.0, "cfg": 0.3, "temperature": 0.8}),
 ]
 WEAK = ("noisy", "short", "clipping")  # voice-clone list labels worth a warning
-MODEL_NAMES = [("multilingual", "Multilingual"), ("english", "English"), ("turbo", "Turbo")]
+MODEL_NAMES = [("multilingual", "Multilingual"), ("v3", "Multilingual v3"), ("english", "English"),
+               ("turbo", "Turbo")]
 TEXT_HINT = "Type or paste the text to speak…"
 DEFAULTS = {
     "voice": None, "lang": "tr", "format": "ogg", "folder": os.path.expanduser("~/Downloads"),
@@ -1199,7 +1200,7 @@ class Window(Gtk.ApplicationWindow):
         for key in ("exaggeration", "cfg"):  # Turbo has no emotion or pacing control
             self.scales[key].set_sensitive(mid != "turbo")
             self.scale_labels[key].set_sensitive(mid != "turbo")
-        note = {"multilingual": "23 languages", "english": "English only",
+        note = {"multilingual": "23 languages", "v3": "23 languages · newer", "english": "English only",
                 "turbo": "English only · fastest"}[mid]
         if not vc.model_cached(mid):
             note += " · downloads 3 GB once"

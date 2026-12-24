@@ -41,7 +41,7 @@ _voice_clone() {
             _filedir "$media"
             return ;;
         -m|--model)  # -m of 'train' is --minutes
-            [ "$cmd" = train ] || COMPREPLY=($(compgen -W "multilingual english turbo" -- "$cur")); return ;;
+            [ "$cmd" = train ] || COMPREPLY=($(compgen -W "multilingual v3 english turbo" -- "$cur")); return ;;
         -l|--lang)
             COMPREPLY=($(compgen -W "$langs" -- "$cur")); return ;;
         -o|--out)

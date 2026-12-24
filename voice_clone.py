@@ -57,6 +57,10 @@ MODELS = {
                      ["ve.pt", "t3_mtl23ls_v2.safetensors", "s3gen.pt",
                       "grapheme_mtl_merged_expanded_v1.json", "conds.pt", "Cangjie5_TC.json"],
                      "23 languages"),
+    "v3": ("ResembleAI/chatterbox",
+           ["ve.pt", "t3_mtl23ls_v3.safetensors", "s3gen.pt",
+            "grapheme_mtl_merged_expanded_v1.json", "conds.pt", "Cangjie5_TC.json"],
+           "23 languages, newer"),
     "english": ("ResembleAI/chatterbox",
                 ["ve.safetensors", "t3_cfg.safetensors", "s3gen.safetensors", "tokenizer.json",
                  "conds.pt"],
@@ -67,6 +71,7 @@ MODELS = {
                "tokenizer_config.json", "vocab.json", "conds.pt"],
               "English only, fastest; reads [laugh] [sigh] ... tags"),
 }
+MULTILINGUAL = {"multilingual", "v3"}
 ENGLISH_ONLY = {"english", "turbo"}
 TURBO_MIN_REF = 5.1  # Turbo refuses a voice of 5 s or less
 
@@ -103,7 +108,15 @@ def load_model(name: str, path: str):
     elif name == "turbo":
         from chatterbox.tts_turbo import ChatterboxTurboTTS as Model
     else:
-        from chatterbox.mtl_tts import ChatterboxMultilingualTTS as Model
+        import chatterbox.mtl_tts as mtl
+        Model = mtl.ChatterboxMultilingualTTS
+        if name == "v3":  # chatterbox-tts 0.1.7 is older than v3 and names the v2 file itself
+            read = mtl.load_safetensors
+            mtl.load_safetensors = lambda f: read(os.path.join(path, MODELS[name][1][1]))
+            try:
+                return Model.from_local(path, "cpu")
+            finally:
+                mtl.load_safetensors = read
     return Model.from_local(path, "cpu")
 
 
@@ -1271,7 +1284,7 @@ def cmd_say(a) -> int:
         for ch in set("".join(c for c, _ in chunks)):
             if not ch.isspace():
                 ids = (model.tokenizer.text_to_tokens(ch, language_id=a.lang)
-                       if a.model == "multilingual" else model.tokenizer.text_to_tokens(ch))
+                       if a.model in MULTILINGUAL else model.tokenizer.text_to_tokens(ch))
                 known[ch] = unk not in ids[0].tolist()
     dropped = sorted(ch for ch, ok in known.items() if not ok)
     if dropped:
@@ -1305,9 +1318,12 @@ def cmd_say(a) -> int:
             from tr_text import tr_lower
             said = " " + tr_lower(said)
         with contextlib.redirect_stdout(io.StringIO()):  # Turbo prints progress notes
-            if a.model == "multilingual":
+            if a.model in MULTILINGUAL:
                 w = model.generate(said, language_id=a.lang, exaggeration=a.exaggeration,
-                                   cfg_weight=a.cfg, temperature=a.temperature)
+                                   cfg_weight=a.cfg, temperature=a.temperature,
+                                   repetition_penalty=1.2 if a.model == "v3" else 2.0)
+                if a.model == "v3":  # its last speech token (40 ms) is noise
+                    w = w[..., : -SR // 25]
                 # chatterbox hooks 3 attention layers on every generate() and never
                 # unhooks them: sentence n ran 3n hooks per token (slower, more memory)
                 for layer in model.t3.tfmr.layers:
@@ -1318,7 +1334,7 @@ def cmd_say(a) -> int:
             else:  # turbo: no emotion or pacing control
                 w = model.generate(said, temperature=a.temperature)
         w = w.squeeze(0).cpu().numpy().astype(np.float32)
-        # only the multilingual model tracks where in the text it is
+        # only the multilingual models track where in the text they are
         an = getattr(getattr(model.t3, "patched_model", None), "alignment_stream_analyzer", None)
         # The model's safety check stops generation as soon as one speech token
         # repeats, even mid-sentence; then the alignment never reaches the end.
@@ -1594,12 +1610,14 @@ TUNING
 
 MODELS (-m)
   multilingual  23 languages, Turkish text expansion (default)
+  v3            the newer multilingual model: made to sound closer to the
+                voice, more natural, with fewer invented sounds
   english       the original Chatterbox, English only
   turbo         English only and the fastest; tags in the text are acted:
                 [laugh] [chuckle] [sigh] [gasp] [cough] ... No -e or -c.
   Each model is downloaded (~3 GB) the first time it is used.
 
-LANGUAGES (-l, multilingual model)
+LANGUAGES (-l, multilingual models)
 {lang_table()}
 
 CLEAN-UP (automatic)
@@ -1651,7 +1669,7 @@ voice (S3Gen) is then fitted to these phrases for a few minutes, and
 the step that does best on phrases it did not train on is kept. The
 voice's speaker embeddings are also averaged over all of its speech.
 The result (a few MB, ref/NAME.tune.pt) is used automatically when the
-voice speaks with the multilingual or the english model (turbo has a
+voice speaks with the multilingual, v3 or english model (turbo has a
 different S3Gen); --untrained turns it off for one run."""
 
 TRAIN_EPILOG = """\
@@ -1695,8 +1713,9 @@ def build_parser() -> argparse.ArgumentParser:
                    help="voice: a saved name (see 'voice-clone list') or any audio/video "
                         "file, whose cleanest 10 s is used (default: the default voice)")
     g.add_argument("-m", "--model", default="multilingual", choices=MODELS, metavar="MODEL",
-                   help="multilingual (23 languages, default), english, or turbo (English, "
-                        "fastest, [laugh] tags); see 'voice-clone -h'")
+                   help="multilingual (23 languages, default), v3 (the newer multilingual "
+                        "model), english, or turbo (English, fastest, [laugh] tags); see "
+                        "'voice-clone -h'")
     g.add_argument("-l", "--lang", default=None, choices=LANGS, metavar="LANG",
                    help="language of the text, ISO code (default: tr; en with the English "
                         "models); see 'voice-clone -h'")
