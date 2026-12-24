@@ -17,7 +17,7 @@ _voice_clone() {
     _init_completion || return
 
     local cmds="say add list rename remove default"
-    local say_opts="-r --ref -l --lang -o --out -f --force -n --takes -p --play --pause -e --exaggeration -c --cfg -t --temperature --seed --speed --exclaim --retries --raw --literal -h --help"
+    local say_opts="-r --ref -m --model -l --lang -o --out -f --force -n --takes -p --play --pause -e --exaggeration -c --cfg -t --temperature --seed --speed --exclaim --retries --raw --literal -h --help"
     local add_opts="-s --start -L --length -d --default -f --force -h --help"
     local langs="ar da de el en es fi fr he hi it ja ko ms nl no pl pt ru sv sw tr zh"
     local media='@(wav|mp3|m4a|ogg|opus|flac|aac|wma|mp4|mkv|webm|mov|WAV|MP3|M4A|OGG|MP4)'
@@ -38,6 +38,8 @@ _voice_clone() {
             COMPREPLY=($(compgen -W "$(_voice_clone_voices)" -- "$cur"))
             _filedir "$media"
             return ;;
+        -m|--model)
+            COMPREPLY=($(compgen -W "multilingual english turbo" -- "$cur")); return ;;
         -l|--lang)
             COMPREPLY=($(compgen -W "$langs" -- "$cur")); return ;;
         -o|--out)

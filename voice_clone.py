@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""voice-clone: speak any text in the voice of a reference recording (Chatterbox Multilingual, CPU)."""
+"""voice-clone: speak any text in the voice of a reference recording (Chatterbox, CPU)."""
 import argparse
 import os
 import re
@@ -34,21 +34,61 @@ FORMATS = {  # output extension -> ffmpeg encoder options
     ".m4a": ["-c:a", "aac", "-b:a", "160k"],
 }
 
-MODEL_FILES = ["ve.pt", "t3_mtl23ls_v2.safetensors", "s3gen.pt",
-               "grapheme_mtl_merged_expanded_v1.json", "conds.pt", "Cangjie5_TC.json"]
+# Chatterbox models (Resemble AI, MIT): name -> (Hugging Face repo, the files
+# it loads, what it is). Each is ~3 GB, downloaded the first time it is used.
+MODELS = {
+    "multilingual": ("ResembleAI/chatterbox",
+                     ["ve.pt", "t3_mtl23ls_v2.safetensors", "s3gen.pt",
+                      "grapheme_mtl_merged_expanded_v1.json", "conds.pt", "Cangjie5_TC.json"],
+                     "23 languages"),
+    "english": ("ResembleAI/chatterbox",
+                ["ve.safetensors", "t3_cfg.safetensors", "s3gen.safetensors", "tokenizer.json",
+                 "conds.pt"],
+                "English only: the original Chatterbox"),
+    "turbo": ("ResembleAI/chatterbox-turbo",
+              ["ve.safetensors", "t3_turbo_v1.safetensors", "s3gen_meanflow.safetensors",
+               "added_tokens.json", "merges.txt", "special_tokens_map.json",
+               "tokenizer_config.json", "vocab.json", "conds.pt"],
+              "English only, fastest; reads [laugh] [sigh] ... tags"),
+}
+ENGLISH_ONLY = {"english", "turbo"}
+TURBO_MIN_REF = 5.1  # Turbo refuses a voice of 5 s or less
 
 
-def model_cached() -> bool:
-    """Are the Chatterbox Multilingual weights in the Hugging Face cache?"""
+def model_dir(name: str = "multilingual") -> str | None:
+    """Folder with all the files of a model in the Hugging Face cache, or None."""
     import glob
 
     hub = os.environ.get("HF_HUB_CACHE") or os.path.join(
         os.environ.get("HF_HOME") or os.path.join(
             os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"), "huggingface"),
         "hub")
-    return any(all(os.path.exists(os.path.join(snap, f)) for f in MODEL_FILES)
-               for snap in glob.glob(os.path.join(hub, "models--ResembleAI--chatterbox",
-                                                  "snapshots", "*")))
+    repo, files, _ = MODELS[name]
+    snaps = glob.glob(os.path.join(hub, "models--" + repo.replace("/", "--"), "snapshots", "*"))
+    return next((snap for snap in sorted(snaps, key=os.path.getmtime, reverse=True)
+                 if all(os.path.exists(os.path.join(snap, f)) for f in files)), None)
+
+
+def model_cached(name: str = "multilingual") -> bool:
+    return model_dir(name) is not None
+
+
+def download_model(name: str) -> str:
+    """Fetch only the files the model loads (the Turbo repo has 1 GB more)."""
+    from huggingface_hub import hf_hub_download
+
+    repo, files, _ = MODELS[name]
+    return os.path.dirname([hf_hub_download(repo_id=repo, filename=f) for f in files][-1])
+
+
+def load_model(name: str, path: str):
+    if name == "english":
+        from chatterbox.tts import ChatterboxTTS as Model
+    elif name == "turbo":
+        from chatterbox.tts_turbo import ChatterboxTurboTTS as Model
+    else:
+        from chatterbox.mtl_tts import ChatterboxMultilingualTTS as Model
+    return Model.from_local(path, "cpu")
 
 
 LANGS = {
@@ -128,7 +168,7 @@ def wav_seconds(path: str) -> float:
     try:
         with wave.open(path) as w:
             return w.getnframes() / w.getframerate()
-    except (wave.Error, EOFError):  # float or 24-bit wav copied in by hand
+    except (wave.Error, EOFError, OSError):  # float or 24-bit wav copied in by hand, or gone
         try:
             r = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration",
                                 "-of", "csv=p=0", path], capture_output=True, text=True)
@@ -867,6 +907,14 @@ def cmd_say(a) -> int:
     ref = resolve_ref(ref_name)
     if ref is None:
         return fail(f"no voice named '{ref_name}'. Saved voices: {', '.join(list_refs()) or '-'}")
+    if a.lang is None:
+        a.lang = "en" if a.model in ENGLISH_ONLY else "tr"
+    elif a.model in ENGLISH_ONLY and a.lang != "en":
+        return fail(f"the {a.model} model reads English only; "
+                    f"use -m multilingual for {LANGS[a.lang]}")
+    if a.model == "turbo" and in_library(ref) and wav_seconds(ref) < TURBO_MIN_REF:
+        return fail(f"the turbo model needs a voice longer than 5 s; "
+                    f"'{os.path.basename(ref)[:-4]}' is {wav_seconds(ref):.1f} s")
 
     if a.text == ["-"]:
         if sys.stdin.isatty():
@@ -893,12 +941,17 @@ def cmd_say(a) -> int:
     if isinstance(outs, str):
         return fail(outs)
 
-    if model_cached():
+    path = model_dir(a.model)
+    if path:
         os.environ["HF_HUB_OFFLINE"] = "1"  # the model is here: never contact the Hub
         os.environ.setdefault("TQDM_DISABLE", "1")
     else:
         os.environ["HF_HUB_OFFLINE"] = "0"
-        print("first run: downloading the model (~3 GB, only once) ...", file=sys.stderr)
+        print(f"first run: downloading the {a.model} model (~3 GB, only once) ...",
+              file=sys.stderr, flush=True)
+    if a.model == "turbo" and (a.exaggeration != 0.5 or a.cfg != 0.5):
+        print("note: the turbo model has no emotion or pacing control; -e and -c are ignored",
+              file=sys.stderr)
 
     import contextlib
     import io
@@ -913,7 +966,6 @@ def cmd_say(a) -> int:
 
     import numpy as np
     import torch
-    from chatterbox.mtl_tts import ChatterboxMultilingualTTS
 
     torch.set_num_threads(THREADS)
     seed0 = a.seed if a.seed is not None else random.randrange(1, 1_000_000)
@@ -925,22 +977,39 @@ def cmd_say(a) -> int:
         if not in_library(ref):  # any recording: use its cleanest 10 s, as 'add' does
             tmp_ref, note = ref_clip(ref)
             cond, voice = tmp_ref, f"{os.path.basename(ref)} ({note})"
+            if a.model == "turbo" and wav_seconds(tmp_ref) < TURBO_MIN_REF:
+                return fail(f"the turbo model needs a voice longer than 5 s; "
+                            f"{os.path.basename(ref)} gives {wav_seconds(tmp_ref):.1f} s")
+        if path is None:
+            path = download_model(a.model)
+            t0 = time.time()
         with contextlib.redirect_stdout(io.StringIO()):  # library load chatter
-            model = ChatterboxMultilingualTTS.from_pretrained(device="cpu")
-        model.prepare_conditionals(cond, exaggeration=a.exaggeration)
+            model = load_model(a.model, path)
+            if a.model == "turbo":  # its loudness step returns float64 under NumPy 2,
+                level = model.norm_loudness  # which the speech tokenizer then rejects
+                model.norm_loudness = lambda wav, sr, **kw: np.asarray(
+                    level(wav, sr, **kw), dtype=np.float32)
+            model.prepare_conditionals(cond, exaggeration=a.exaggeration)
     finally:
         if tmp_ref and os.path.exists(tmp_ref):
             os.remove(tmp_ref)
-    print(f"model loaded ({time.time() - t0:.0f} s), voice: {voice}", file=sys.stderr)
+    print(f"model loaded ({time.time() - t0:.0f} s), voice: {voice}"
+          + ("" if a.model == "multilingual" else f", model: {a.model}"), file=sys.stderr)
 
     # Characters the model has no token for (emoji, arrows, ...) become an
     # unknown token and can garble the sentence: leave them out.
-    unk = model.tokenizer.tokenizer.token_to_id("[UNK]")
     known: dict[str, bool] = {}
-    for ch in set("".join(c for c, _ in chunks)):
-        if not ch.isspace():
-            ids = model.tokenizer.text_to_tokens(ch, language_id=a.lang)[0].tolist()
-            known[ch] = unk not in ids
+    if a.model == "turbo":  # byte-level tokens: nothing is unknown, but emoji etc. are noise
+        for ch in set("".join(c for c, _ in chunks)):
+            known[ch] = ch.isascii() or unicodedata.category(ch) not in (
+                "So", "Sm", "Sk", "Cs", "Co", "Cn")
+    else:
+        unk = model.tokenizer.tokenizer.token_to_id("[UNK]")
+        for ch in set("".join(c for c, _ in chunks)):
+            if not ch.isspace():
+                ids = (model.tokenizer.text_to_tokens(ch, language_id=a.lang)
+                       if a.model == "multilingual" else model.tokenizer.text_to_tokens(ch))
+                known[ch] = unk not in ids[0].tolist()
     dropped = sorted(ch for ch, ok in known.items() if not ok)
     if dropped:
         print("left out characters the model cannot read: " + " ".join(dropped),
@@ -970,9 +1039,17 @@ def cmd_say(a) -> int:
             # capitalizing the first letter (ı -> I -> i).
             from tr_text import tr_lower
             said = " " + tr_lower(said)
-        w = model.generate(said, language_id=a.lang, exaggeration=a.exaggeration,
-                           cfg_weight=a.cfg, temperature=a.temperature)
+        with contextlib.redirect_stdout(io.StringIO()):  # Turbo prints progress notes
+            if a.model == "multilingual":
+                w = model.generate(said, language_id=a.lang, exaggeration=a.exaggeration,
+                                   cfg_weight=a.cfg, temperature=a.temperature)
+            elif a.model == "english":
+                w = model.generate(said, exaggeration=a.exaggeration, cfg_weight=a.cfg,
+                                   temperature=a.temperature)
+            else:  # turbo: no emotion or pacing control
+                w = model.generate(said, temperature=a.temperature)
         w = w.squeeze(0).cpu().numpy().astype(np.float32)
+        # only the multilingual model tracks where in the text it is
         an = getattr(getattr(model.t3, "patched_model", None), "alignment_stream_analyzer", None)
         # The model's safety check stops generation as soon as one speech token
         # repeats, even mid-sentence; then the alignment never reaches the end.
@@ -1079,7 +1156,7 @@ def files_table() -> str:
             (f"{d}/tr_text.py", "Turkish text expansion"),
             (f"{d}/ref/", "saved voices (.default = default)"),
             (f"{d}/venv/", "Python environment (~1.8 GB)"),
-            ("~/.cache/huggingface/", "model weights (~3 GB)")]
+            ("~/.cache/huggingface/", "model weights (~3 GB per model)")]
     w = max(len(p) for p, _ in rows) + 3
     return "\n".join(f"  {p:<{w}}{what}" for p, what in rows)
 
@@ -1092,7 +1169,8 @@ voice-clone [options] "TEXT"       speak TEXT in a saved voice
 DESCRIPTION = """\
 Speak any text in the voice of a reference recording.
 Runs fully offline on the CPU; nothing is uploaded anywhere.
-Model: Chatterbox Multilingual (Resemble AI, MIT license), 23 languages."""
+Models: Chatterbox Multilingual (23 languages), English and Turbo
+(Resemble AI, MIT license)."""
 
 EPILOG = f"""\
 Run 'voice-clone say -h' or 'voice-clone add -h' for every option.
@@ -1126,6 +1204,8 @@ SPEAKING
   voice-clone --seed 7 "Same take every time."
       Same seed + same text + same settings = same audio. Every run prints
       its seed, so a good take can be made again.
+  voice-clone -m turbo "Oh no [laugh] that was close."
+      English with the Turbo model: faster, and [laugh] [sigh] ... are acted.
   voice-clone -o ~/Music/hi.mp3 "Selam."
       mp3, ogg, opus, flac or m4a instead of wav: just name the file so.
   voice-clone - < script.txt
@@ -1172,7 +1252,14 @@ TUNING
   Every run sounds different        -> expected; lock a good take with --seed
   Pauses between sentences too long -> --pause 0.25 (default 0.4)
 
-LANGUAGES (-l)
+MODELS (-m)
+  multilingual  23 languages, Turkish text expansion (default)
+  english       the original Chatterbox, English only
+  turbo         English only and the fastest; tags in the text are acted:
+                [laugh] [chuckle] [sigh] [gasp] [cough] ... No -e or -c.
+  Each model is downloaded (~3 GB) the first time it is used.
+
+LANGUAGES (-l, multilingual model)
 {lang_table()}
 
 CLEAN-UP (automatic)
@@ -1188,8 +1275,8 @@ NOTES
   * Loading the model takes ~5-20 s, then a short sentence ~10-20 s on a
     recent laptop CPU. 6 threads by default (all cores was slower on a hybrid
     Intel CPU); VOICE_CLONE_THREADS=N overrides.
-  * The model (~3 GB) is downloaded on the first run; after that nothing
-    is sent anywhere (Hugging Face offline mode).
+  * Each model (~3 GB) is downloaded the first time it is used; after that
+    nothing is sent anywhere (Hugging Face offline mode).
   * Output is 24 kHz mono.
   * Chatterbox adds an inaudible watermark (Perth) to every output.
   * Use your own voice or a voice you have permission to use.
@@ -1228,8 +1315,12 @@ def build_parser() -> argparse.ArgumentParser:
     g.add_argument("-r", "--ref", default=None, metavar="NAME|FILE",
                    help="voice: a saved name (see 'voice-clone list') or any audio/video "
                         "file, whose cleanest 10 s is used (default: the default voice)")
-    g.add_argument("-l", "--lang", default="tr", choices=LANGS, metavar="LANG",
-                   help="language of the text, ISO code (default: tr); see 'voice-clone -h'")
+    g.add_argument("-m", "--model", default="multilingual", choices=MODELS, metavar="MODEL",
+                   help="multilingual (23 languages, default), english, or turbo (English, "
+                        "fastest, [laugh] tags); see 'voice-clone -h'")
+    g.add_argument("-l", "--lang", default=None, choices=LANGS, metavar="LANG",
+                   help="language of the text, ISO code (default: tr; en with the English "
+                        "models); see 'voice-clone -h'")
     g.add_argument("-o", "--out", default=None, metavar="FILE",
                    help="output file: .wav .mp3 .ogg .opus .flac or .m4a "
                         "(default: ~/Downloads/clone_YYYYMMDD_HHMMSS.wav)")

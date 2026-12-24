@@ -6,9 +6,17 @@ the one-time model download nothing leaves your machine.
 
 ![VoiceCloner: voice with preview player, style and speed, text, results](docs/voicecloner.png)
 
-Built on [Chatterbox Multilingual](https://github.com/resemble-ai/chatterbox)
-(Resemble AI, MIT license, 23 languages), with extra work for Turkish and for
-clean, glitch-free output.
+Built on [Chatterbox](https://github.com/resemble-ai/chatterbox) (Resemble AI,
+MIT license), with extra work for Turkish and for clean, glitch-free output.
+Three models to choose from:
+
+| Model | Languages | Speed on a laptop CPU | Notes |
+| --- | --- | --- | --- |
+| Multilingual (default) | 23, Turkish included | ~15 s a sentence | Emotion and pace control |
+| English | English | ~15–20 s a sentence | The original Chatterbox |
+| Turbo | English | ~6 s a sentence | Acts tags such as `[laugh]`, `[sigh]`, `[cough]`; no emotion or pace control |
+
+Each model is downloaded (~3 GB) the first time it is used.
 
 ```sh
 voice-clone add ~/Downloads/recording.mp3 john   # save a voice from any audio/video file
@@ -46,6 +54,11 @@ voice-clone -r john -p "Merhaba, nasılsın?"      # make it speak (-p plays it)
   sentence, and headings and list items stay apart. Chinese and Japanese
   split at 。！？ and get their own pacing checks. Characters the model
   cannot read, such as emoji, are left out.
+- **Models.** `-m english` and `-m turbo` switch to the English-only
+  models; Turbo is about three times faster and acts tags in the text:
+  `[laugh]`, `[chuckle]`, `[sigh]`, `[gasp]`, `[cough]`, `[whispering]` and
+  more. The voice library, clean-up, takes and output formats work the same
+  with every model.
 - **Speed and delivery.** `--speed 1.25` (0.5–2.0) makes the result faster
   or slower at the same pitch. `--exclaim` says every sentence as an
   exclamation; with `-e 1.0 -c 0.3` it sounds angry. In the window these are
@@ -101,6 +114,9 @@ at the end of a row removes that voice. **Add voice…** saves a new voice
 from any recording or video; the ⋮ menu sets the default voice or renames
 one. Under the voice, its recording can be played with a seek line and a
 playback volume; the player in **Results** plays the results the same way.
+**Model** picks Multilingual, English or Turbo; with an English-only model the
+language is set to English, and with Turbo the Emotion and Pace options are
+greyed out because it has none.
 
 **Style** (Natural, Calm, Lively, Angry) sets the delivery in one click.
 Angry says every sentence as an exclamation with strong emphasis; the model
@@ -125,6 +141,7 @@ voice-clone default anna                   # voice used when -r is not given
 
 voice-clone "Bugün hava çok güzel."        # default voice, Turkish
 voice-clone -l en "Notification received." # English (23 languages, see -h)
+voice-clone -m turbo "Oh no [laugh] close one."  # fastest, English only
 voice-clone -r anna -o hi.mp3 "Selam."     # pick voice and output file
 voice-clone -r ~/clip.m4a "Merhaba."       # any recording, without saving it
 voice-clone -n 3 -p "Hoş geldin."          # three takes, played in order

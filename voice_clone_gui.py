@@ -64,16 +64,20 @@ STYLES = [
     ("angry", "Angry", {"exaggeration": 1.0, "cfg": 0.3, "temperature": 0.8}),
 ]
 WEAK = ("noisy", "short", "clipping")  # voice-clone list labels worth a warning
+MODEL_NAMES = [("multilingual", "Multilingual"), ("english", "English"), ("turbo", "Turbo")]
+TEXT_HINT = "Type or paste the text to speak…"
 DEFAULTS = {
     "voice": None, "lang": "tr", "format": "ogg", "folder": os.path.expanduser("~/Downloads"),
     "exaggeration": 0.5, "cfg": 0.5, "temperature": 0.8, "pause": 0.4, "speed": 1.0,
     "takes": 1, "literal": False, "raw": False, "play": True, "volume": 1.0,
-    "size": [640, 760], "style": "",
+    "size": [640, 760], "style": "", "model": "multilingual",
 }
 # Colours of the desktop theme: black, off-white text, steel labels, an
 # ice -> cobalt blue accent; green/amber/red only for done/warning/error.
 CSS = b"""
-.vc-window { background-color: #000000; }
+/* text colour and no shadows: a light theme would put dark text on the black */
+.vc-window { background-color: #000000; color: #e6e9ec; }
+.vc-window * { text-shadow: none; -gtk-icon-shadow: none; }
 
 .vc-card {
   background-color: #06080b;
@@ -92,7 +96,7 @@ CSS = b"""
 .vc-hint { color: rgba(169, 187, 197, 0.45); }
 .vc-sep { background-color: rgba(169, 187, 197, 0.10); min-height: 1px; }
 
-.vc-card scrolledwindow, .vc-card viewport, .vc-card list { background-color: transparent; }
+.vc-card scrolledwindow, .vc-card viewport, .vc-card list { background-color: transparent; color: #e6e9ec; }
 .vc-card textview, .vc-card textview text {
   background-color: transparent;
   color: #e6e9ec;
@@ -103,6 +107,7 @@ CSS = b"""
 /* fields: voice picker, combo boxes, entries */
 .vc-picker, .vc-card combobox button.combo, .vc-card entry {
   background-color: #000000;
+  color: #e6e9ec;
   background-image: none;
   border: 1px solid rgba(169, 187, 197, 0.22);
   border-radius: 8px;
@@ -118,11 +123,12 @@ CSS = b"""
 
 popover.vc-pop {
   background-color: #05070a;
+  color: #e6e9ec;
   border: 1px solid rgba(90, 169, 255, 0.35);
   border-radius: 10px;
   padding: 4px;
 }
-popover.vc-pop list { background-color: transparent; }
+popover.vc-pop list { background-color: transparent; color: #e6e9ec; }
 popover.vc-pop row { border-radius: 7px; transition: background-color 170ms cubic-bezier(0, 0, 0.2, 1); }
 popover.vc-pop row:hover { background-color: rgba(90, 169, 255, 0.08); }
 popover.vc-pop row:selected { background-color: #18345f; box-shadow: inset 3px 0 #5aa9ff; }
@@ -291,6 +297,8 @@ progressbar.vc-progress progress, scale.vc-seek highlight, .vc-options scale hig
 }
 .vc-options scale slider:hover { box-shadow: 0 0 0 5px rgba(90, 169, 255, 0.35); }
 .vc-options scale value { color: #a9bbc5; }
+.vc-options scale:disabled, .vc-field:disabled { opacity: 0.35; }  /* Turbo: no Emotion/Pace */
+.vc-card combobox:disabled { opacity: 0.55; }  /* English-only model: language fixed */
 """
 
 
@@ -872,6 +880,26 @@ class Window(Gtk.ApplicationWindow):
         self.voice_bar.btn.set_tooltip_text("Listen to this voice's recording")
         body.pack_start(self.voice_bar, False, False, 0)
 
+        # which Chatterbox model speaks
+        row = Gtk.Box(spacing=8)
+        body.pack_start(row, False, False, 0)
+        row.pack_start(self._field("Model"), False, False, 0)
+        self.model = Gtk.ComboBoxText()
+        for mid, name in MODEL_NAMES:
+            self.model.append(mid, name)
+        self.model.set_active_id(self.cfg["model"] if self.cfg["model"] in vc.MODELS
+                                 else "multilingual")
+        self.model.set_tooltip_text(
+            "Multilingual: 23 languages, the best for Turkish. English: the original "
+            "Chatterbox, English only. Turbo: English only and the fastest; it also acts "
+            "[laugh], [sigh], [cough] … written in the text, but has no Emotion or Pace "
+            "control. Each model is downloaded (~3 GB) the first time it is used.")
+        row.pack_start(self.model, False, False, 0)
+        self.model_note = Gtk.Label(xalign=0, ellipsize=Pango.EllipsizeMode.END)
+        self.model_note.get_style_context().add_class("vc-dim")
+        row.pack_start(self.model_note, True, True, 0)
+        self._lang_before = None  # the multilingual language while an English model is chosen
+
         row = Gtk.Box(spacing=8)
         body.pack_start(row, False, False, 0)
         row.pack_start(self._field("Language"), False, False, 0)
@@ -932,7 +960,7 @@ class Window(Gtk.ApplicationWindow):
         scroll.add(self.text)
         overlay = Gtk.Overlay()
         overlay.add(scroll)
-        self.hint = Gtk.Label(label="Type or paste the text to speak…", xalign=0, yalign=0,
+        self.hint = Gtk.Label(label=TEXT_HINT, xalign=0, yalign=0,
                               margin_start=3, margin_top=2)
         self.hint.get_style_context().add_class("vc-hint")
         self.hint.set_halign(Gtk.Align.START)
@@ -952,6 +980,8 @@ class Window(Gtk.ApplicationWindow):
             self.scales[key].connect("value-changed", lambda s: self.sync_style())
         self.style.connect("changed", self.style_changed)
         self.sync_style()
+        self.model.connect("changed", self.model_changed)
+        self.model_changed()
         if self.cfg["style"] == "custom":  # chosen on purpose, even with a preset's values
             self._syncing = True
             self.style.set_active_id("custom")
@@ -1083,11 +1113,12 @@ class Window(Gtk.ApplicationWindow):
 
     def _options(self):
         grid = Gtk.Grid(column_spacing=12, row_spacing=6)
-        self.scales = {}
+        self.scales, self.scale_labels = {}, {}
         for i, (key, label, lo, hi, step, default, tip) in enumerate(SLIDERS):
             lab = self._field(label)
             lab.set_tooltip_text(tip)
             grid.attach(lab, 0, i, 1, 1)
+            self.scale_labels[key] = lab
             s = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, lo, hi, step)
             s.set_digits(2)
             s.set_value_pos(Gtk.PositionType.RIGHT)
@@ -1145,6 +1176,32 @@ class Window(Gtk.ApplicationWindow):
         exp.add(card)
         self.options_exp = exp
         return exp
+
+    def model_changed(self, *_):
+        """English-only models fix the language; Turbo ignores Emotion and Pace."""
+        mid = self.model.get_active_id() or "multilingual"
+        english = mid in vc.ENGLISH_ONLY
+        if english:
+            if self._lang_before is None:
+                self._lang_before = self.lang.get_active_id()
+            self.lang.set_active_id("en")
+        elif self._lang_before is not None:
+            self.lang.set_active_id(self._lang_before)
+            self._lang_before = None
+        self.lang.set_sensitive(not english)
+        self.lang.set_tooltip_text("This model reads English only." if english else
+                                   "Language of the text. A wrong one reads it with that accent.")
+        for key in ("exaggeration", "cfg"):  # Turbo has no emotion or pacing control
+            self.scales[key].set_sensitive(mid != "turbo")
+            self.scale_labels[key].set_sensitive(mid != "turbo")
+        note = {"multilingual": "23 languages", "english": "English only",
+                "turbo": "English only · fastest"}[mid]
+        if not vc.model_cached(mid):
+            note += " · downloads 3 GB once"
+        self.model_note.set_text(note)
+        self.model_note.set_tooltip_text(note)
+        self.hint.set_text(TEXT_HINT + ("  [laugh] [sigh] [cough] … are acted." if mid == "turbo"
+                                        else ""))
 
     def sync_style(self):
         """Show the preset that matches the sliders, or Custom."""
@@ -1412,7 +1469,7 @@ class Window(Gtk.ApplicationWindow):
     # ------------------------------------------------------------ speaking
 
     def out_path(self, folder, text, ext, takes):
-        words = " ".join(re.findall(r"\w+", text)[:6])
+        words = " ".join(re.findall(r"\w+", re.sub(r"\[[^\]]*\]", " ", text))[:6])  # no [laugh]
         stem = vc.slugify(words)[:48].strip("-")
         if stem == "voice" and "voice" not in words.lower():  # e.g. Russian or Chinese text
             stem = "clone"
@@ -1459,8 +1516,13 @@ class Window(Gtk.ApplicationWindow):
         self.save_settings()
         takes = int(self.takes.get_active_id())
         out = self.out_path(folder, text, "." + self.fmt.get_active_id(), takes)
-        args = [CLI, "say", "-r", vc.ref_path(voice), "-l", self.lang.get_active_id(), "-o", out,
-                "-n", str(takes)]
+        model = self.model.get_active_id() or "multilingual"
+        if model == "turbo" and 0 < vc.wav_seconds(vc.ref_path(voice)) < vc.TURBO_MIN_REF:
+            self.set_status("Turbo needs a voice longer than 5 s; pick another voice or "
+                            "another model.", error=True)
+            return
+        args = [CLI, "say", "-r", vc.ref_path(voice), "-m", model,
+                "-l", self.lang.get_active_id(), "-o", out, "-n", str(takes)]
         for key, flag in (("exaggeration", "-e"), ("cfg", "-c"), ("temperature", "-t"),
                           ("pause", "--pause"), ("speed", "--speed")):
             args += [flag, f"{self.scales[key].get_value():.2f}"]
@@ -1520,8 +1582,8 @@ class Window(Gtk.ApplicationWindow):
                     row.update()
         elif line.startswith("model loaded"):
             r["loaded"] = time.time()
-        elif line.startswith("first run: downloading"):
-            r["note"] = "Downloading the model (~3 GB, only once)…"
+        elif m := re.match(r"first run: downloading the (\w+) model", line):
+            r["note"] = f"Downloading the {m.group(1).capitalize()} model (~3 GB, only once)…"
         elif line.startswith("voice-clone:"):
             r["error"] = line.removeprefix("voice-clone: ")
         elif line.startswith(("note:", "left out characters")):
@@ -1572,6 +1634,7 @@ class Window(Gtk.ApplicationWindow):
             self.get_application().release()
             self.destroy()
             return
+        self.model_changed()  # a first run may have downloaded the model
         saved = [p for p in r["saved"] if os.path.isfile(p)]  # (one may be in the trash)
         took = mmss(time.time() - r["t0"])
         names = ", ".join(os.path.basename(p) for p in saved)
@@ -1752,7 +1815,8 @@ class Window(Gtk.ApplicationWindow):
     def save_settings(self):
         c = self.cfg
         c["voice"] = self.voice_id()
-        c["lang"] = self.lang.get_active_id()
+        c["lang"] = self._lang_before or self.lang.get_active_id()  # the multilingual one
+        c["model"] = self.model.get_active_id() or "multilingual"
         c["format"] = self.fmt.get_active_id()
         c["folder"] = self.folder.get_filename() or c["folder"]
         for key, s in self.scales.items():
