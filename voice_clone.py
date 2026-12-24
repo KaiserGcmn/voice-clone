@@ -16,12 +16,28 @@ REF_DIR = os.path.join(HERE, "ref")
 DEFAULT_FILE = os.path.join(REF_DIR, ".default")
 SR = 24000
 FRAME = 0.05  # seconds per analysis frame
-COMMANDS = {"say", "add", "list", "ls", "remove", "rm", "default", "rename", "mv"}
+COMMANDS = {"say", "add", "train", "breaths", "list", "ls", "remove", "rm", "default", "rename",
+            "mv"}
 
-# PyTorch uses every core by default; on hybrid Intel CPUs the slow low-power
+def physical_cores() -> int:
+    """CPU cores, not hyper-threads: two threads on one core only fight over
+    it (i5-1145G7, 4 cores/8 threads: a sentence took 53 s with 4 threads,
+    65 s with 6, 64 s with 8)."""
+    try:
+        with open("/proc/cpuinfo", encoding="ascii", errors="replace") as f:
+            blocks = [dict((k.strip(), v.strip()) for k, v in
+                           (ln.split(":", 1) for ln in b.splitlines() if ":" in ln))
+                      for b in f.read().split("\n\n")]
+        n = len({(b.get("physical id"), b.get("core id")) for b in blocks if "core id" in b})
+    except OSError:
+        n = 0
+    return n or max(1, (os.cpu_count() or 2) // 2)
+
+
+# PyTorch uses every thread by default; on hybrid Intel CPUs the slow low-power
 # cores hold every step back (Core Ultra 7 255H: 38 s for a sentence with all
-# 16 threads, 17 s with 6).
-THREADS = int(os.environ.get("VOICE_CLONE_THREADS") or 0) or min(os.cpu_count() or 1, 6)
+# 16 threads, 17 s with 6), and hyper-threads share a core (see above).
+THREADS = int(os.environ.get("VOICE_CLONE_THREADS") or 0) or min(physical_cores(), 6)
 TARGET_DB = -20.0  # output loudness: RMS of the voiced parts, dBFS
 REF_SECONDS = 10.0  # the model only uses the first 10 s of a reference
 FORMATS = {  # output extension -> ffmpeg encoder options
@@ -120,6 +136,21 @@ def ref_path(name: str) -> str:
     return os.path.join(REF_DIR, name + ".wav")
 
 
+def tune_file(name: str) -> str:
+    """What 'train' learned about a saved voice (see tune.py)."""
+    return os.path.join(REF_DIR, name + ".tune.pt")
+
+
+def breaths_file(name: str) -> str:
+    """Breaths taken out of a saved voice's recordings (see breath.py)."""
+    return os.path.join(REF_DIR, name + ".breaths.wav")
+
+
+def voice_files(name: str) -> list[str]:
+    """What is kept next to a saved voice's clip."""
+    return [tune_file(name), breaths_file(name)]
+
+
 def saved_name(name: str) -> str:
     """A saved voice's name as typed ('anna' or 'anna.wav'); never a path
     out of the library."""
@@ -129,7 +160,8 @@ def saved_name(name: str) -> str:
 
 def list_refs() -> list[str]:
     try:
-        return sorted(f[:-4] for f in os.listdir(REF_DIR) if f.endswith(".wav"))
+        return sorted(f[:-4] for f in os.listdir(REF_DIR)
+                      if f.endswith(".wav") and not f.endswith(".breaths.wav"))
     except FileNotFoundError:
         return []
 
@@ -324,15 +356,62 @@ def cmd_add(a) -> int:
 
     os.makedirs(REF_DIR, exist_ok=True)
     write_wav(dest, clip)
+    for f in voice_files(name):  # learned from the voice this one replaces
+        if os.path.exists(f):
+            os.remove(f)
     if a.default:
         set_default(name)
 
     print(f"Added voice '{name}': {len(clip) / SR:.1f} s "
           f"(from {s * FRAME:.1f}-{e * FRAME:.1f} s of {total:.1f} s)")
     print("Quality: " + "; ".join(quality_notes(clip, db[s:e])))
+    print(breaths_note(keep_breaths(name, [x])))
     if get_default() == name:
         print("This is the default voice.")
     print(f'Try it:  voice-clone -r {name} -p "Hello, this is my new voice."')
+    return 0
+
+
+def keep_breaths(name: str, sources: list, only_if_more: bool = False) -> int:
+    """Find the voice's breaths in its recordings (decoded audio) and keep
+    them as ref/NAME.breaths.wav -> how many. With only_if_more, breaths it
+    already has are kept unless more are found."""
+    from breath import LIMIT, find_breaths, load_bank, save_bank
+
+    each = max(LIMIT // max(len(sources), 1), 6)
+    found = [c for x in sources for c in find_breaths(x, each)][:LIMIT]
+    path = breaths_file(name)
+    have = len(load_bank(path)) if only_if_more else 0
+    if have and len(found) <= have:
+        return -have
+    if found:
+        save_bank(path, found)
+    elif os.path.exists(path):
+        os.remove(path)
+    return len(found)
+
+
+def breaths_note(n: int) -> str:
+    if n > 0:
+        return f"Breaths: {n} found in the recording, used between sentences"
+    if n < 0:
+        return f"Breaths: kept the {-n} it already had (not more found here)"
+    return ("Breaths: none clear enough in the recording; synthetic ones are used "
+            "(voice-clone breaths NAME FILE tries another recording)")
+
+
+def cmd_breaths(a) -> int:
+    name = saved_name(a.name)
+    if not os.path.isfile(ref_path(name)):
+        return fail(f"no voice named '{a.name}'. Saved voices: {', '.join(list_refs()) or '-'}")
+    files = [os.path.expanduser(f) for f in a.files]
+    for f in files:
+        if not os.path.isfile(f):
+            return fail(f"file not found: {f}")
+    n = keep_breaths(name, [decode(f) for f in files])
+    print(breaths_note(n))
+    if n:
+        print(f"Listen to them: {breaths_file(name).replace(os.path.expanduser('~'), '~', 1)}")
     return 0
 
 
@@ -350,6 +429,8 @@ def cmd_list(a) -> int:
             secs = len(x) / SR
         except (SystemExit, OSError):  # unreadable file, or no ffmpeg
             label, secs = "unreadable", wav_seconds(ref_path(r))
+        if os.path.exists(tune_file(r)):
+            label += ", trained"
         rows.append((r, secs, label))
     w = max(len(r) for r in refs)
     lw = max(len(label) for _, _, label in rows)
@@ -369,6 +450,9 @@ def cmd_remove(a) -> int:
             rc = fail(f"no voice named '{typed}'")
             continue
         os.remove(ref_path(name))
+        for f in voice_files(name):
+            if os.path.exists(f):
+                os.remove(f)
         if name == default and os.path.exists(DEFAULT_FILE):
             os.remove(DEFAULT_FILE)
         removed.append(name)
@@ -392,6 +476,11 @@ def cmd_rename(a) -> int:
                     f"Give another name, or add --force to replace it.")
     was_default = get_default() == old
     os.replace(ref_path(old), ref_path(new))
+    for f_old, f_new in zip(voice_files(old), voice_files(new)):
+        if os.path.exists(f_old):
+            os.replace(f_old, f_new)
+        elif os.path.exists(f_new):  # --force over a trained voice
+            os.remove(f_new)
     if was_default:
         set_default(new)
     print(f"Renamed '{old}' to '{new}'." + (" It is still the default voice." if was_default else ""))
@@ -534,23 +623,27 @@ def speech_len(text: str) -> int:
     return len(text) + 2 * len(HAN.findall(text)) + len(KANA_HANGUL.findall(text))
 
 
-def split_text(text: str, limit: int = 220) -> list[tuple[str, bool]]:
-    """Sentences generated one by one, each flagged if it ends a sentence.
-    Abbreviations, initials and ordinals don't end a sentence; very long
-    sentences (over `limit`, in speech_len) are broken at a comma, else at a
-    space, else hard."""
+MID, SENTENCE, PARAGRAPH = 0, 1, 2  # where a chunk ends (split_text)
+
+
+def split_text(text: str, limit: int = 220) -> list[tuple[str, int]]:
+    """Sentences generated one by one, each flagged with where it ends: MID
+    (a long sentence broken up), SENTENCE, or PARAGRAPH (also a heading or
+    list item); the flag is true for both sentence ends. Abbreviations,
+    initials and ordinals don't end a sentence; very long sentences (over
+    `limit`, in speech_len) are broken at a comma, else at a space, else hard."""
     sentences = []
     for block in text_blocks(text):
         block = re.sub(r"\s+", " ", block).strip()
         start = 0
         for m in re.finditer(r"[.!?…]+(?=\s)|[。！？]+", block):  # 。 needs no space
             if is_sentence_end(block[start : m.end()], block[m.end() :].lstrip()):
-                sentences.append(block[start : m.end()])
+                sentences.append((block[start : m.end()], SENTENCE))
                 start = m.end()
-        sentences.append(block[start:])
+        sentences.append((block[start:], PARAGRAPH))
 
-    chunks: list[tuple[str, bool]] = []
-    for p in (s.strip() for s in sentences):
+    chunks: list[tuple[str, int]] = []
+    for p, end in ((s.strip(), e) for s, e in sentences):
         while speech_len(p) > limit:
             room, n = len(p), 0
             for i, ch in enumerate(p):  # the characters that fit in the limit
@@ -563,12 +656,61 @@ def split_text(text: str, limit: int = 220) -> list[tuple[str, bool]]:
                 cut = p.rfind(" ", 0, room)
             if cut <= 0:  # no comma or space at all (e.g. a long link)
                 cut = room - 1
-            chunks.append((p[: cut + 1].strip(), False))
+            chunks.append((p[: cut + 1].strip(), MID))
             p = p[cut + 1 :].strip()
         if p:
-            chunks.append((p, True))
+            chunks.append((p, end))
+        elif end == PARAGRAPH and chunks:  # "...": the paragraph still ends here
+            chunks[-1] = (chunks[-1][0], PARAGRAPH)
     # nothing to say in a chunk of only punctuation ("...", "!!")
-    return [(c, e) for c, e in chunks if any(ch.isalnum() for ch in c)]
+    out = []
+    for c, e in chunks:
+        if any(ch.isalnum() for ch in c):
+            out.append((c, e))
+        elif out and e == PARAGRAPH:
+            out[-1] = (out[-1][0], PARAGRAPH)
+    return out
+
+
+GROUP_LIMIT = 150  # speech_len of consecutive sentences said in one go
+
+
+def group_sentences(chunks: list, limit: int = GROUP_LIMIT) -> list:
+    """Consecutive sentences of one paragraph said in one generation, up to
+    `limit`. A sentence generated on its own starts from the same neutral
+    state every time: measured, the median pitch of generated sentences
+    varied half as much as in real speech (0.26 vs 0.56 semitones) and every
+    one fell the same way at its end, the sing-song of a machine reading
+    sentence by sentence. Said together, the model links them the way a
+    speaker does, pause included (Chatterbox-TTS-Extended batches sentences
+    for the same reason). Pieces of a broken-up long sentence stay alone."""
+    out: list = []
+    for c, e in chunks:
+        if (out and out[-1][1] == SENTENCE and e != MID
+                and speech_len(out[-1][0]) + 1 + speech_len(c) <= limit):
+            out[-1] = (out[-1][0] + " " + c, e)
+        else:
+            out.append((c, e))
+    return out
+
+
+def gap_after(chunk: str, end: int, pause: float, rng) -> float:
+    """Silence after a chunk, from how it ends: half a pause inside a long
+    sentence, longer after a question, an exclamation or trailing dots,
+    almost two at a paragraph break. Every gap varies by up to 15% so the
+    rhythm is not mechanical (rng: seeded per take, so --seed repeats it)."""
+    tail = chunk.rstrip("\"'”’»)] ")
+    if end == MID:
+        k = 0.5
+    elif end == PARAGRAPH:
+        k = 1.8
+    elif tail.endswith(("...", "…")):
+        k = 1.4
+    elif tail.endswith(("?", "!", "？", "！")):
+        k = 1.15
+    else:
+        k = 1.0
+    return pause * k * rng.uniform(0.85, 1.15)
 
 
 def expected_seconds(chars: int) -> float:
@@ -747,6 +889,54 @@ def clean_chunk(w, chars: int, text_done: float | None = None):
     return np.concatenate(parts), cut
 
 
+def background(waves):
+    """Spectrum and level of the pauses the model left inside its own speech
+    -> (spectrum, rms), or None when they are (nearly) digital silence.
+    Gaps between sentences get the same background: a jump from that faint
+    room sound to dead silence and back is what makes joined sentences sound
+    gated and machine-made."""
+    import numpy as np
+
+    n, hop, frames = 512, int(SR * CF), []
+    for w in waves:
+        db = frame_db(w, CF)
+        if db.size < 10:
+            continue
+        quiet = db < max(float(np.percentile(db, 95)) - 35, -60) - 6  # well under the voice
+        for j in range(2, len(db) - 3):  # away from the edges of a sound
+            if quiet[j - 2 : j + 3].all() and (j + 1) * hop + n - hop <= len(w):
+                frames.append(w[j * hop : j * hop + n])
+    if len(frames) < 20:  # under ~0.2 s of pauses: nothing reliable to copy
+        return None
+    f = np.stack(frames).astype(np.float64)
+    rms = float(np.sqrt((f ** 2).mean()))
+    if rms < 10 ** (-80 / 20):
+        return None
+    spec = np.sqrt((np.abs(np.fft.rfft(f * np.hanning(n), axis=1)) ** 2).mean(axis=0))
+    return spec, rms
+
+
+def room_tone(bg, samples: int, rng):
+    """`samples` of noise with the spectrum and level of `bg` (see background),
+    faded in and out over 20 ms."""
+    import numpy as np
+
+    if bg is None or samples <= 0:
+        return np.zeros(max(samples, 0), dtype=np.float32)
+    spec, rms = bg
+    noise = rng.standard_normal(samples + 1024)
+    x = np.fft.rfft(noise)
+    x *= np.interp(np.linspace(0, 1, len(x)), np.linspace(0, 1, len(spec)), spec)
+    y = np.fft.irfft(x, n=len(noise))[512 : 512 + samples]
+    y *= rms / max(float(np.sqrt((y ** 2).mean())), 1e-12)
+    fade = min(int(SR * 0.02), samples // 2)
+    if fade:
+        ramp = np.linspace(0.0, 1.0, fade)
+        y[:fade] *= ramp
+        y[-fade:] *= ramp[::-1]
+    return y.astype(np.float32)
+
+
 def speech_rms(w) -> float:
     import numpy as np
 
@@ -866,6 +1056,7 @@ LIMITS = [  # option, attribute, lowest, highest
     ("-t/--temperature", "temperature", 0.05, 2.0),
     ("--pause", "pause", 0.0, 5.0),
     ("--speed", "speed", 0.5, 2.0),
+    ("--breath", "breath", 0.0, 3.0),
     ("-n/--takes", "takes", 1, 20),
     ("--retries", "retries", 0, 5),
 ]
@@ -877,6 +1068,58 @@ def check_limits(a) -> str | None:
         if not lo <= v <= hi:  # also catches nan
             return f"{flag} must be between {lo:g} and {hi:g} (got {v:g})"
     return None
+
+
+MAX_REPEAT = 8  # same speech token this many times in a row = stuck (see below)
+
+
+def allow_held_sounds(max_repeat: int = MAX_REPEAT) -> None:
+    """Chatterbox ends a sentence as soon as one speech token (40 ms) comes
+    twice in a row, to stop loops. But real speech repeats tokens all the
+    time: a held vowel, an "s", a pause (7% of the tokens of real Turkish
+    speech; the longest run measured was 15), while generated speech had
+    0.9%: the model could never hold a sound. Here only `max_repeat`
+    identical tokens in a row count as stuck; the alignment checks for real
+    loops (long tail, repeated text) stay as they are. Measured, this alone
+    changes little while the repetition penalty (2.0) also pushes repeats
+    away; lowering that to 1.2 brought repeats to 9% but pitch only 8%
+    livelier and one squeak in 8 sentences, so the penalty is left alone."""
+    import torch
+    import chatterbox.models.t3.inference.alignment_stream_analyzer as asa
+
+    cls = asa.AlignmentStreamAnalyzer
+    if getattr(cls, "_held_sounds", False):
+        return
+    upstream = cls.step
+
+    def step(self, logits, next_token=None):
+        seen = self.__dict__.setdefault("_recent_tokens", [])
+        if next_token is not None:
+            t = next_token.reshape(-1)[0].item() if torch.is_tensor(next_token) else next_token
+            seen.append(int(t))
+            del seen[:-max_repeat]
+        logits = upstream(self, logits, next_token=None)  # its own 2x check sees nothing
+        if len(seen) >= max_repeat and len(set(seen)) == 1:
+            logits = torch.full_like(logits, -(2 ** 15))
+            logits[..., self.eos_idx] = 2 ** 15
+        return logits
+
+    cls.step = step
+    cls._held_sounds = True
+
+
+def model_env(name: str) -> str | None:
+    """Set up the Hugging Face library -> the model's folder, None if it is
+    still to be downloaded."""
+    path = model_dir(name)
+    if path:
+        os.environ["HF_HUB_OFFLINE"] = "1"  # the model is here: never contact the Hub
+        os.environ.setdefault("TQDM_DISABLE", "1")
+    else:
+        os.environ["HF_HUB_OFFLINE"] = "0"
+        print(f"first run: downloading the {name} model (~3 GB, only once) ...",
+              file=sys.stderr, flush=True)
+    return path
 
 
 def ref_clip(path: str) -> tuple[str, str]:
@@ -933,7 +1176,10 @@ def cmd_say(a) -> int:
     if a.lang == "tr" and not a.literal:
         from tr_text import normalize
         text = normalize(text)  # 15 -> on beş, %20 -> yüzde yirmi, Dr. -> Doktor ...
-    chunks = split_text(text)
+    if not a.no_breaks:
+        from phrasing import add_breaks
+        text = add_breaks(text, a.lang)  # "... geldim çünkü" -> "... geldim, çünkü"
+    chunks = group_sentences(split_text(text))
     if not chunks:
         return fail("text is empty")
     takes = a.takes
@@ -941,14 +1187,7 @@ def cmd_say(a) -> int:
     if isinstance(outs, str):
         return fail(outs)
 
-    path = model_dir(a.model)
-    if path:
-        os.environ["HF_HUB_OFFLINE"] = "1"  # the model is here: never contact the Hub
-        os.environ.setdefault("TQDM_DISABLE", "1")
-    else:
-        os.environ["HF_HUB_OFFLINE"] = "0"
-        print(f"first run: downloading the {a.model} model (~3 GB, only once) ...",
-              file=sys.stderr, flush=True)
+    path = model_env(a.model)
     if a.model == "turbo" and (a.exaggeration != 0.5 or a.cfg != 0.5):
         print("note: the turbo model has no emotion or pacing control; -e and -c are ignored",
               file=sys.stderr)
@@ -968,6 +1207,7 @@ def cmd_say(a) -> int:
     import torch
 
     torch.set_num_threads(THREADS)
+    allow_held_sounds()
     seed0 = a.seed if a.seed is not None else random.randrange(1, 1_000_000)
 
     t0 = time.time()
@@ -993,8 +1233,31 @@ def cmd_say(a) -> int:
     finally:
         if tmp_ref and os.path.exists(tmp_ref):
             os.remove(tmp_ref)
+    tuned = tune_file(voice) if in_library(ref) else None
+    if tuned and os.path.exists(tuned) and not a.untrained:
+        if a.model == "turbo":  # the other two share one voice converter, Turbo has its own
+            print(f"note: training of '{voice}' not used: it does not fit the turbo model",
+                  file=sys.stderr)
+        else:
+            from tune import apply_tune
+            try:
+                voice += ", " + apply_tune(model, tuned)
+            except (ValueError, KeyError, RuntimeError) as e:
+                print(f"note: training of '{voice}' not used: {e}", file=sys.stderr)
     print(f"model loaded ({time.time() - t0:.0f} s), voice: {voice}"
           + ("" if a.model == "multilingual" else f", model: {a.model}"), file=sys.stderr)
+
+    breaths = None  # the voice's own breaths, else synthetic ones (see breath.py)
+    if not a.raw and a.breath > 0:
+        import breath as br
+        name = os.path.splitext(os.path.basename(ref))[0]
+        clips = br.load_bank(breaths_file(name)) if in_library(ref) else []
+        where = "from the voice's recording"
+        if not clips:  # the voice's 10 s clip, or the whole recording given with -r
+            clips, where = br.find_breaths(decode(ref)), "from its clip"
+        print(f"breaths: {len(clips)} {where}" if clips else
+              "breaths: synthetic (none found in the voice's recording)", file=sys.stderr)
+        breaths = clips
 
     # Characters the model has no token for (emoji, arrows, ...) become an
     # unknown token and can garble the sentence: leave them out.
@@ -1026,6 +1289,8 @@ def cmd_say(a) -> int:
         greek_q = a.lang == "el" and said.endswith(";")  # Greek ; is a question mark
         if ends_sentence and said[-1] in ",:;" and not greek_q:
             said = said[:-1] + "."  # "Malzemeler:" is said like the end of a sentence
+        if a.exclaim:  # sentences said together in this chunk end in "!" too
+            said = re.sub(r"(?<=[^\W\d_])\.(?=\s)", "!", said)
         if a.exclaim and ends_sentence:  # "." -> "!": higher, more forceful (measured)
             if unicodedata.category(said[-1])[0] in "LMN":  # no end mark (Hindi ends in a mark)
                 said += "！" if HAN.search(said) or KANA_HANGUL.search(said) else "!"
@@ -1043,6 +1308,10 @@ def cmd_say(a) -> int:
             if a.model == "multilingual":
                 w = model.generate(said, language_id=a.lang, exaggeration=a.exaggeration,
                                    cfg_weight=a.cfg, temperature=a.temperature)
+                # chatterbox hooks 3 attention layers on every generate() and never
+                # unhooks them: sentence n ran 3n hooks per token (slower, more memory)
+                for layer in model.t3.tfmr.layers:
+                    layer.self_attn._forward_hooks.clear()
             elif a.model == "english":
                 w = model.generate(said, exaggeration=a.exaggeration, cfg_weight=a.cfg,
                                    temperature=a.temperature)
@@ -1095,11 +1364,28 @@ def cmd_say(a) -> int:
             pieces = [(w * float(np.clip(target / v, 0.6, 1.7)) if v > 0 else w, e)
                       for (w, e), v in zip(pieces, levels)]
         audio = []
-        for k, (w, ends_sentence) in enumerate(pieces):
+        rng, noise = random.Random(seed), np.random.default_rng(seed)
+        bg = None if a.raw else background([w for w, _ in pieces])
+        gaps = []
+        for k, ((w, ends), (chunk, _)) in enumerate(zip(pieces, chunks)):
             audio.append(w)
             if k < len(pieces) - 1:
-                gap = a.pause if ends_sentence else a.pause / 2
-                audio.append(np.zeros(int(SR * max(gap, 0)), dtype=np.float32))
+                if a.raw:
+                    gap = a.pause if ends else a.pause / 2
+                else:
+                    gap = gap_after(chunk, ends, a.pause, rng)
+                gaps.append(gap)
+                if breaths is None:
+                    audio.append(room_tone(bg, int(SR * max(gap, 0)), noise))
+        if breaths is not None:  # the same gaps, breathing in where a speaker would
+            import breath as br
+            brng = np.random.default_rng(seed + 1)
+            level = float(np.median([v for v in (speech_rms(w) for w, _ in pieces) if v > 0]
+                                    or [10 ** (TARGET_DB / 20)]))
+            audio = [br.assemble([w for w, _ in pieces], [e for _, e in pieces], gaps,
+                                 br.Breather(breaths, brng, a.breath),
+                                 lambda k: room_tone(bg, k, noise), level, brng,
+                                 [c for c, _ in chunks[: len(pieces)]])[0]]
         audio = change_speed(np.concatenate(audio), a.speed)
         if not a.raw:
             return set_level(audio)
@@ -1140,6 +1426,45 @@ def cmd_say(a) -> int:
     return 130 if interrupted else 0
 
 
+def cmd_train(a) -> int:
+    if not 1 <= a.minutes <= 120:  # also catches nan
+        return fail(f"--minutes must be between 1 and 120 (got {a.minutes:g})")
+    files = [os.path.expanduser(f) for f in a.files]
+    for f in files:
+        if not os.path.isfile(f):
+            return fail(f"file not found: {f}")
+    name = slugify(a.name[:-4] if a.name.endswith(".wav") else a.name)
+    if not os.path.isfile(ref_path(name)):
+        # a new voice: save its 10 s reference from the first recording, as 'add' does
+        rc = cmd_add(argparse.Namespace(file=files[0], name=name, start=None, length=None,
+                                        default=False, force=False))
+        if rc:
+            return rc
+        print()
+    os.environ.setdefault("TQDM_DISABLE", "1")
+    import warnings
+    warnings.filterwarnings("ignore", category=FutureWarning)
+    warnings.filterwarnings("ignore", message="pkg_resources is deprecated")
+    import logging
+    logging.getLogger().setLevel(logging.ERROR)
+    from tune import train
+
+    print(f"Training '{name}' for up to {a.minutes:g} min ...", file=sys.stderr)
+    sources = [decode(f) for f in files]
+    try:
+        tune = train(ref_path(name), sources, minutes=a.minutes,
+                     threads=THREADS,
+                     log=lambda m: tell("  " + m))
+    except KeyboardInterrupt:
+        print("\ninterrupted; nothing saved", file=sys.stderr)
+        return 130
+    print(f"Trained '{name}': {tune['minutes']:.1f} min of speech, "
+          f"saved as {tune_file(name).replace(os.path.expanduser('~'), '~', 1)}")
+    print(breaths_note(keep_breaths(name, sources, only_if_more=True)))
+    print(f'Try it:  voice-clone -r {name} -p "Merhaba, bu benim yeni sesim."')
+    return 0
+
+
 # ---------------------------------------------------------------- help text
 
 def lang_table(cols: int = 4) -> str:
@@ -1154,16 +1479,21 @@ def files_table() -> str:
     d = HERE.replace(os.path.expanduser("~"), "~", 1)
     rows = [(f"{d}/voice_clone.py", "this script"),
             (f"{d}/tr_text.py", "Turkish text expansion"),
-            (f"{d}/ref/", "saved voices (.default = default)"),
+            (f"{d}/tune.py", "training ('voice-clone train')"),
+            (f"{d}/breath.py", "breathing between sentences"),
+            (f"{d}/ref/", "saved voices (.default = default, NAME.tune.pt = trained,\n"
+                          "NAME.breaths.wav = its breaths)"),
             (f"{d}/venv/", "Python environment (~1.8 GB)"),
             ("~/.cache/huggingface/", "model weights (~3 GB per model)")]
     w = max(len(p) for p, _ in rows) + 3
-    return "\n".join(f"  {p:<{w}}{what}" for p, what in rows)
+    return "\n".join(f"  {p:<{w}}" + what.replace("\n", "\n" + " " * (w + 2)) for p, what in rows)
 
 
 USAGE = """\
 voice-clone [options] "TEXT"       speak TEXT in a saved voice
        voice-clone add FILE [NAME]        save a voice from any recording
+       voice-clone train NAME FILE...     learn the voice from minutes of speech
+       voice-clone breaths NAME FILE...   take the voice's breaths from a recording
        voice-clone list | default NAME | rename OLD NEW | remove NAME"""
 
 DESCRIPTION = """\
@@ -1227,6 +1557,14 @@ MANAGING VOICES
   voice-clone remove john
       Delete a saved voice (the original recording is not touched).
 
+TRAINING A VOICE (more natural, closer timbre)
+  voice-clone train john interview.mp3
+      Learn 'john' from minutes of speech instead of 10 seconds: the
+      part of the model that gives speech its voice is fitted to it for
+      about 5 minutes (-m 10: longer). Used automatically from then on;
+      --untrained compares with the untrained voice. 2-10 minutes of clear
+      speech of one person works best; other voices and music are left out.
+
 A GOOD RECORDING
   * One speaker; no music, echo or background noise. 'add' reports the quality.
   * 10+ seconds of natural speech; the model uses 10 s of it.
@@ -1246,11 +1584,13 @@ TURKISH TEXT (-l tr)
 
 TUNING
   Doesn't sound like the reference  -> try -c 0.3, or a cleaner recording
+  Thin, metallic or robotic voice   -> voice-clone train NAME RECORDING
   Flat / robotic delivery           -> -e 0.6 ... 0.8
   Over-acted / too fast             -> -e 0.3 and -c 0.5 ... 0.6
   Skips or repeats words            -> -t 0.6 or another --seed; shorten the sentence
   Every run sounds different        -> expected; lock a good take with --seed
   Pauses between sentences too long -> --pause 0.25 (default 0.4)
+  Breaths too loud / too soft / off -> --breath 0.5 / 2 / 0
 
 MODELS (-m)
   multilingual  23 languages, Turkish text expansion (default)
@@ -1269,12 +1609,16 @@ CLEAN-UP (automatic)
   matched between sentences, the whole output is set to the same loudness
   and every cut is faded (no clicks). A sentence that still comes out cut
   off or far too long is generated again. --raw turns all of this off.
+  The voice breathes in where a speaker does: before the first sentence,
+  at a paragraph, at most sentence ends and, after a long run without
+  air, in a pause inside one. The breaths are the voice's own, taken from
+  its recording ('voice-clone breaths -h'); deeper before a long sentence.
   Ctrl+C keeps the sentences that are already finished.
 
 NOTES
   * Loading the model takes ~5-20 s, then a short sentence ~10-20 s on a
-    recent laptop CPU. 6 threads by default (all cores was slower on a hybrid
-    Intel CPU); VOICE_CLONE_THREADS=N overrides.
+    recent laptop CPU. One thread per CPU core, at most 6 (more was slower
+    on hybrid and hyper-threaded CPUs); VOICE_CLONE_THREADS=N overrides.
   * Each model (~3 GB) is downloaded the first time it is used; after that
     nothing is sent anywhere (Hugging Face offline mode).
   * Output is 24 kHz mono.
@@ -1297,6 +1641,41 @@ examples:
   voice-clone add "Video by someone.mp3"          name from the file: video-by-someone
   voice-clone add interview.mp4 anna -s 95         the part starting at 1:35
   voice-clone add new.wav john --force --default"""
+
+
+TRAIN_DESCRIPTION = """\
+Learn a voice from minutes of its speech instead of 10 seconds.
+The recordings are cut into phrases; phrases of another voice, music or
+noise are left out. The part of the model that gives the speech its
+voice (S3Gen) is then fitted to these phrases for a few minutes, and
+the step that does best on phrases it did not train on is kept. The
+voice's speaker embeddings are also averaged over all of its speech.
+The result (a few MB, ref/NAME.tune.pt) is used automatically when the
+voice speaks with the multilingual or the english model (turbo has a
+different S3Gen); --untrained turns it off for one run."""
+
+TRAIN_EPILOG = """\
+examples:
+  voice-clone train anna interview.mp3              train the saved voice 'anna'
+  voice-clone train anna part1.m4a part2.m4a -m 10  two recordings, 10 minutes
+  voice-clone train john talk.mp4                   new voice: also saves 'john'
+
+  2-10 minutes of clear speech of one person works best."""
+
+
+BREATHS_DESCRIPTION = """\
+Take a saved voice's breaths from its recordings.
+A speaker breathes in before most sentences, and the clone does too: the
+breaths are the voice's own, taken from the pauses of its recording and
+cleaned of the recording's noise. 'add' and 'train' do this by
+themselves; use this for a voice added before, or to try a recording with
+clearer breaths. They are kept as ref/NAME.breaths.wav (listen to it);
+without one, the voice breathes synthetic breaths."""
+
+BREATHS_EPILOG = """\
+examples:
+  voice-clone breaths anna interview.mp3
+  voice-clone breaths john talk1.mp4 talk2.m4a"""
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1344,6 +1723,10 @@ def build_parser() -> argparse.ArgumentParser:
     d.add_argument("-t", "--temperature", type=float, default=0.8, metavar="0.3-1.2",
                    help="randomness; lower is steadier but flatter, higher is livelier but "
                         "error-prone (default: 0.8)")
+    d.add_argument("--breath", type=float, default=1.0, metavar="0-3",
+                   help="how audible the breaths are that are taken before sentences and in "
+                        "long pauses, as a speaker breathes: 0 turns them off, 0.5 is softer, "
+                        "2 louder (default: 1)")
     d.add_argument("--exclaim", action="store_true",
                    help="say every sentence as an exclamation (. is read as !): louder and "
                         "more forceful; with -e 1.0 -c 0.3 it sounds angry")
@@ -1360,7 +1743,33 @@ def build_parser() -> argparse.ArgumentParser:
     q.add_argument("--literal", action="store_true",
                    help="Turkish: read the text exactly as written (no number, date or "
                         "abbreviation expansion)")
+    q.add_argument("--no-breaks", action="store_true",
+                   help="pause only at punctuation (by default long sentences also get short "
+                        "pauses where a speaker would take a breath: before 'çünkü', after "
+                        "'gelince' ...; Turkish and English)")
+    q.add_argument("--untrained", action="store_true",
+                   help="ignore what 'voice-clone train' learned for this voice")
     sp.set_defaults(func=cmd_say)
+
+    tr = sub.add_parser("train", prog="voice-clone train", formatter_class=raw,
+                        help="learn a voice from minutes of its speech (more natural sound)",
+                        description=TRAIN_DESCRIPTION, epilog=TRAIN_EPILOG)
+    tr.add_argument("name", metavar="NAME",
+                    help="saved voice to train; a new name is added from the first FILE")
+    tr.add_argument("files", nargs="+", metavar="FILE",
+                    help="recordings of that voice (any audio or video ffmpeg reads)")
+    tr.add_argument("-m", "--minutes", type=float, default=5.0, metavar="MIN",
+                    help="training time in minutes (default: 5); it stops earlier when "
+                         "it stops getting better")
+    tr.set_defaults(func=cmd_train)
+
+    bp = sub.add_parser("breaths", prog="voice-clone breaths", formatter_class=raw,
+                        help="take a voice's breaths from its recordings",
+                        description=BREATHS_DESCRIPTION, epilog=BREATHS_EPILOG)
+    bp.add_argument("name", metavar="NAME", help="saved voice")
+    bp.add_argument("files", nargs="+", metavar="FILE",
+                    help="recordings of that voice (any audio or video ffmpeg reads)")
+    bp.set_defaults(func=cmd_breaths)
 
     ad = sub.add_parser("add", prog="voice-clone add", formatter_class=raw, help="save a voice from any recording",
                         description=ADD_DESCRIPTION, epilog=ADD_EPILOG)

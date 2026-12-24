@@ -6,6 +6,7 @@ _voice_clone_voices() {
     dir=$(dirname "$(readlink -f "$bin")")/ref
     for f in "$dir"/*.wav; do
         [ -e "$f" ] || continue
+        [[ $f == *.breaths.wav ]] && continue
         f=${f##*/}
         out+=("${f%.wav}")
     done
@@ -16,8 +17,9 @@ _voice_clone() {
     local cur prev words cword
     _init_completion || return
 
-    local cmds="say add list rename remove default"
-    local say_opts="-r --ref -m --model -l --lang -o --out -f --force -n --takes -p --play --pause -e --exaggeration -c --cfg -t --temperature --seed --speed --exclaim --retries --raw --literal -h --help"
+    local cmds="say add train breaths list rename remove default"
+    local say_opts="-r --ref -m --model -l --lang -o --out -f --force -n --takes -p --play --pause -e --exaggeration -c --cfg -t --temperature --seed --speed --breath --exclaim --retries --raw --literal --no-breaks --untrained -h --help"
+    local train_opts="-m --minutes -h --help"
     local add_opts="-s --start -L --length -d --default -f --force -h --help"
     local langs="ar da de el en es fi fr he hi it ja ko ms nl no pl pt ru sv sw tr zh"
     local media='@(wav|mp3|m4a|ogg|opus|flac|aac|wma|mp4|mkv|webm|mov|WAV|MP3|M4A|OGG|MP4)'
@@ -26,7 +28,7 @@ _voice_clone() {
     local cmd="" i
     for ((i = 1; i < cword; i++)); do
         case ${words[i]} in
-            say|add|list|ls|rename|mv|remove|rm|default) cmd=${words[i]}; break ;;
+            say|add|train|breaths|list|ls|rename|mv|remove|rm|default) cmd=${words[i]}; break ;;
             -*) ;;
             *) [ -z "$cmd" ] && cmd=say; break ;;
         esac
@@ -38,13 +40,13 @@ _voice_clone() {
             COMPREPLY=($(compgen -W "$(_voice_clone_voices)" -- "$cur"))
             _filedir "$media"
             return ;;
-        -m|--model)
-            COMPREPLY=($(compgen -W "multilingual english turbo" -- "$cur")); return ;;
+        -m|--model)  # -m of 'train' is --minutes
+            [ "$cmd" = train ] || COMPREPLY=($(compgen -W "multilingual english turbo" -- "$cur")); return ;;
         -l|--lang)
             COMPREPLY=($(compgen -W "$langs" -- "$cur")); return ;;
         -o|--out)
             _filedir '@(wav|mp3|ogg|opus|flac|m4a)'; return ;;
-        --pause|--speed|-e|--exaggeration|-c|--cfg|-t|--temperature|--seed|--retries|-n|--takes|-s|--start|-L|--length)
+        --pause|--speed|--breath|-e|--exaggeration|-c|--cfg|-t|--temperature|--seed|--retries|-n|--takes|-s|--start|-L|--length|--minutes)
             return ;;
     esac
 
@@ -60,6 +62,15 @@ _voice_clone() {
         add)
             if [[ $cur == -* ]]; then
                 COMPREPLY=($(compgen -W "$add_opts" -- "$cur"))
+            else
+                _filedir "$media"
+            fi ;;
+        train|breaths)  # NAME (a saved voice; train: or a new one), then recordings
+            if [[ $cur == -* ]]; then
+                [ "$cmd" = train ] || train_opts="-h --help"
+                COMPREPLY=($(compgen -W "$train_opts" -- "$cur"))
+            elif [ "$prev" = "$cmd" ]; then
+                COMPREPLY=($(compgen -W "$(_voice_clone_voices)" -- "$cur"))
             else
                 _filedir "$media"
             fi ;;
